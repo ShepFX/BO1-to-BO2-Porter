@@ -1,0 +1,21 @@
+diff --git a/src/Husky/Husky/Games/BlackOps.cs b/src/Husky/Husky/Games/BlackOps.cs
+index 4d1eefc..d7fdd50 100644
+--- a/src/Husky/Husky/Games/BlackOps.cs
++++ b/src/Husky/Husky/Games/BlackOps.cs
+@@ -1,4 +1,4 @@
+-﻿// ------------------------------------------------------------------------
++// ------------------------------------------------------------------------
+ // Husky - Call of Duty BSP Extractor
+ // Copyright (C) 2018 Philip/Scobalula
+ //
+@@ -260,7 +260,9 @@ namespace Husky
+             var firstXModelName = reader.ReadNullTerminatedString(reader.ReadInt32(reader.ReadInt32(assetPoolsAddress + 0x14) + 4));
+ 
+             // Validate by XModel Name
+-            if (firstXModelName == "void" || firstXModelName == "defaultactor" || firstXModelName == "defaultweapon")
++            // Mods (e.g. Stairway to Hell) load other xmodels first: also accept a loaded GfxWorld by name.
++            var gfxName = reader.ReadNullTerminatedString(reader.ReadInt32(reader.ReadInt32(assetPoolsAddress + 0x44)));
++            if (firstXModelName == "void" || firstXModelName == "defaultactor" || firstXModelName == "defaultweapon" || gfxName.EndsWith(".d3dbsp"))
+             {
+                 // Load BSP Pools (they only have a size of 1 so we have no free header)
+                 var gfxMapAsset = reader.ReadStruct<GfxMap>(reader.ReadInt32(assetPoolsAddress + 0x44));

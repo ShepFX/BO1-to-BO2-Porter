@@ -1,0 +1,30 @@
+"""Which BO1 map the port tools work on: PORT_MAP=kino (default) or PORT_MAP=sth.
+
+Each map keeps its own <prefix>-dump (OAT Unlinker), <prefix>-extract (memory reads, json) and
+<prefix>-build (Linker zone_source/zone_raw/zone_out) folders.
+"""
+import os
+
+ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
+MAPS = {
+    "kino": dict(bo1="zombie_theater", mod="zm_ShepsKino"),
+    "sth": dict(bo1="zombie_sth", mod="zm_StairwayToHell"),
+}
+MAP = os.environ.get("PORT_MAP", "kino")
+BO1 = MAPS[MAP]["bo1"]
+MOD = MAPS[MAP]["mod"]
+DUMP = os.path.join(ROOT, f"{MAP}-dump")
+EXTRACT = os.path.join(ROOT, f"{MAP}-extract")
+BUILD = os.path.join(ROOT, f"{MAP}-build")
+HUSKY = os.path.join(ROOT, f"husky-cli/exported_maps/black_ops/sp/{BO1}/{BO1}")  # + .obj/.mtl/.map
+ENTS = os.path.join(DUMP, f"out/maps/{BO1}.d3dbsp.ents")
+# Game installs (Plutonium folders with main/ and zone/): set BO1_DIR / BO2_DIR to your own.
+BO1_DIR = os.environ.get("BO1_DIR", r"D:/PlutoAlterware/Plutonium/BO1")
+BO2_DIR = os.environ.get("BO2_DIR", r"D:/PlutoAlterware/Plutonium/BO2")
+
+
+def ex(name):
+    """Path of an extracted file; 'kino_*' file names take the map's prefix."""
+    if name.startswith("kino_"):
+        name = f"{MAP}_" + name[5:]
+    return os.path.join(EXTRACT, name)

@@ -1,0 +1,563 @@
+"""Build map_gfx.glb + map_col.glb for Kino der Toten (stage 1: placeholder materials, open map).
+
+Inputs (paths relative to the t6-custom-map folder):
+  husky-cli/exported_maps/black_ops/sp/zombie_theater/zombie_theater.obj   world geometry (Husky)
+  kino-extract/kino_clipmap.json                                          collision (read_t5_clipmap.py)
+  kino-dump/out/maps/zombie_theater.d3dbsp.ents                           entities (OAT Unlinker)
+"""
+import json, os, re, sys
+import mapcfg as C
+import numpy as np
+import obj_load
+import gameplay
+import doors
+from glb import GlbWriter, to_gltf, yaw_matrix
+
+ROOT = os.path.join(os.path.dirname(__file__), "..")
+OBJ = C.HUSKY + ".obj"
+CLIP = C.ex("kino_clipmap.json")
+ENTS = C.ENTS
+OUT = os.path.join(C.BUILD, "zone_raw/zm_transit/bsp")
+
+MAX_TERRAIN_TRIS = 65535
+SPAWN_GROUP, SPAWNER_GROUP, ZONE = "initial_spawn_points", "zone_start_spawners", "zone_start"
+
+# Stage 1 placeholders: Kino material keyword -> stock BO2 world material in zm_transit.
+PLACEHOLDERS = [
+    (("black",), "wpc/global_black"),
+    (("carpet", "velvet", "curtain", "cloth"), "wpc/cloth_carpet_red"),
+    (("brick",), "wpc/brick_wall_clean_plain"),
+    (("concrete", "cement", "rock", "stone", "rubble", "trashpile", "ter_"), "wpc/ch_concrete_base_01"),
+    (("wood", "door", "floor", "reel", "chair"), "wpc/core_wood_dark"),
+    (("plaster", "wallpaper", "ceiling"), "wpc/plaster_wall_wallpaper07_base"),
+    (("tile",), "wpc/ceramic_floor_tile_large_tan"),
+    (("metal", "rebar", "beam", "gantry", "pipe", "chain", "fence", "trim"), "wpc/metal_wall_painted_grey"),
+]
+DEFAULT_PLACEHOLDER = "wpc/plaster_wall_wallpaper07_base"
+# Surfaces with no usable material yet (tools/shadow/sky, or decals whose BO1 material wasn't in the map zone).
+SKIP_GFX = ("caulk", "shadow", "sky", "extracam", "hdrportal")
+GLOW_CARDS = {"incandescent_white"}
+MATERIAL_MAP = C.ex("material_map.json")
+MATERIALS_DIR = os.path.join(C.BUILD, "zone_raw/zm_transit/materials")
+PROPS = C.ex("props.json")
+MOON_COLOR = (0.55, 0.62, 0.78)
+MOON_INTENSITY = 0.6
+SURFACE_MATERIALS = C.ex("kino_surface_materials.json")
+SURFACE_MAP = C.ex("surface_material_map.json")
+BRUSHMODELS = C.ex("kino_brushmodels.json")
+# Brush models that stay out for now: buyable doors, window barrier boards (pfNN_auto1) and the
+# teleporter cable's "on" state. Everything else (exploder chunks, roof sections...) is static.
+# quad_roof_crumble_fx_origin_*: roof chunks BO1 deletes at load (zombie_theater_quad.gsc);
+# theater_extracam_screen: hidden at load in BO1.
+DYNAMIC_BMODEL = re.compile(r"(door|^pf\d+_auto\d+$|link_cable_o(n|ff)|curtains_clip|^quad_roof_crumble_fx_origin_|^theater_extracam_screen$)")
+
+
+def surface_type(t6_material):
+    """BO2 gfx surface type from the technique the material ended up with."""
+    p = os.path.join(MATERIALS_DIR, t6_material + ".json")
+    tech = json.load(open(p))["techniqueSet"] if os.path.exists(p) else ""
+    if "unlitdecal" in tech or "unlit_add" in tech:
+        return "emissive_transparent"
+    if "unlit" in tech:
+        return "emissive_opaque"
+    if "_b0" in tech:
+        return "lit_transparent"
+    return "lit_opaque"
+
+
+def placeholder_for(mat):
+    low = mat.lower()
+    for keys, t6 in PLACEHOLDERS:
+        if any(k in low for k in keys):
+            return t6
+    return DEFAULT_PLACEHOLDER
+
+
+def load_ents():
+    txt = open(ENTS, encoding="latin-1").read()
+    return [dict(re.findall(r'"([^"]*)" "([^"]*)"', b)) for b in re.findall(r"\{([^{}]*)\}", txt)]
+
+
+def vec(s):
+    return [float(x) for x in s.split()]
+
+
+def flag_names(value, table):
+    return [name for bit, name in table if value & bit]
+
+
+CONTENT_BITS = [(1, "solid"), (2, "foliage"), (0x10, "transparent"), (0x20, "water"), (0x40, "canshootclip"),
+                (0x80, "clipmissile"), (0x200, "vehicleclip"), (0x400, "itemclip"), (0x800, "sky"),
+                (0x1000, "ainosight"), (0x2000, "clipshot"), (0x10000, "playerclip"), (0x20000, "monsterclip"),
+                (0x1000000, "interactible"), (0x8000000, "detail"), (0x10000000, "structural"), (0x80000000, "nodrop")]
+SURFACE_BITS = [(1, "nodamage"), (2, "slick"), (4, "sky"), (8, "ladder"), (0x10, "noimpact"), (0x20, "nomarks"),
+                (0x80, "nodraw"), (0x100, "nopenetrate"), (0x1000, "caulk"), (0x2000, "nosteps"), (0x4000, "nonsolid"),
+                (0x4000000, "mantleon"), (0x8000000, "mantleover"), (0x10000000, "mount")]
+SURFACE_TYPES = ["", "bark", "brick", "carpet", "cloth", "concrete", "dirt", "flesh", "foliage", "glass", "grass",
+                 "gravel", "ice", "metal", "mud", "paper", "plaster", "rock", "sand", "snow", "water", "wood",
+                 "asphalt", "ceramic", "plastic", "rubber", "cushion", "fruit", "paintedmetal", "player",
+                 "tallgrass", "riotshield"]
+
+
+def col_material(w, contents, sflags):
+    key = (contents, sflags)
+    surf = flag_names(sflags, SURFACE_BITS)
+    stype = (sflags >> 20) & 0x1F
+    if stype:
+        surf.append(SURFACE_TYPES[stype])
+    extras = {"contentflags": ", ".join(flag_names(contents, CONTENT_BITS)) or "solid"}
+    if surf:
+        extras["surfaceflags"] = ", ".join(surf)
+    return w.material(key, f"col_{contents:08x}_{sflags:08x}", extras)
+
+
+def angles_matrix(angles):
+    """CoD (pitch, yaw, roll) -> 3x3 matrix whose columns are the forward/left/up axes."""
+    p, y, r = np.radians(angles)
+    sp, cp, sy, cy, sr, cr = np.sin(p), np.cos(p), np.sin(y), np.cos(y), np.sin(r), np.cos(r)
+    forward = np.array([cp * cy, cp * sy, -sp])
+    right = np.array([-sr * sp * cy + cr * sy, -sr * sp * sy - cr * cy, -sr * cp])
+    up = np.array([cr * sp * cy + sr * sy, cr * sp * sy - sr * cy, cr * cp])
+    return np.stack([forward, -right, up], axis=1)
+
+
+def brushmodel_placements(ents):
+    """{submodel index: (R, origin) or None if left out}. Brush model geometry is stored
+    relative to its entity, so it has to be moved into place."""
+    by_model = {e["model"]: e for e in ents if e.get("model", "").startswith("*")}
+    _, door_parts = doors.collect(ents)
+    out = {}
+    for key, e in by_model.items():
+        idx = int(key[1:])
+        if (e.get("classname") != "script_brushmodel" or DYNAMIC_BMODEL.search(e.get("targetname", ""))
+                or idx in door_parts):
+            out[idx] = None
+        else:
+            out[idx] = (angles_matrix(vec(e.get("angles", "0 0 0"))), np.array(vec(e.get("origin", "0 0 0"))))
+    return out
+
+
+def build_gfx(ents):
+    V, N, T, G = obj_load.load(OBJ)
+    V = np.array(V, np.float64) / 2.54  # Husky exports in cm (x2.54) for Maya
+    N = np.array(N, np.float64)
+    # Move brush-model surfaces (stored relative to their entity) into place; drop the dynamic ones.
+    keep_vertex = np.ones(len(V), bool)
+    V_local = V.copy()                      # brush-model verts are entity-local in BO1
+    vert_sub = np.zeros(len(V), np.int64)   # owning brush model per vertex
+    if os.path.exists(BRUSHMODELS):
+        bm = json.load(open(BRUSHMODELS))
+        place = brushmodel_placements(ents)
+        for model in bm["models"][1:]:
+            for si in range(model["startSurfIndex"], model["startSurfIndex"] + model["surfaceCount"]):
+                surf = bm["surfaces"][si]
+                vs = slice(surf["vertexIndex"], surf["vertexIndex"] + surf["vertexCount"])
+                vert_sub[vs] = model["index"]
+                pl = place.get(model["index"])
+                if pl is None:
+                    keep_vertex[vs] = False
+                else:
+                    R, o = pl
+                    V[vs] = V[vs] @ R.T + o
+                    N[vs] = N[vs] @ R.T
+    V_game = V.copy()
+    if C.MAP == "sth":
+        # World positions for door parts too (drawn from entity-local geometry): local + BO1 origin.
+        _, parts = doors.collect(ents)
+        for sub, e in parts.items():
+            sel = vert_sub == sub
+            if sel.any():
+                V_game[sel] = V_local[sel] + vec(e.get("origin", "0 0 0")) + doors.SHIFT.get(sub, 0)
+    V = to_gltf(V.astype(np.float32))
+    N = to_gltf(N.astype(np.float32))
+    T = np.array(T, np.float32)
+    T[:, 1] = 1.0 - T[:, 1]  # Husky writes 1-v
+    # Baked BO1 lighting as vertex colour (tools/bake_lighting.py); plain white if not baked.
+    lp = C.ex("vertex_light.npy")
+    L = np.load(lp) if os.path.exists(lp) else np.ones(len(V), np.float32)
+    COL = np.stack([L, L, L, np.ones_like(L)], axis=1).astype(np.float32)
+    if C.MAP == "sth":
+        import sth_lighting
+        COL = sth_lighting.tint(V_game, L, ents)
+    mat_map = json.load(open(MATERIAL_MAP)) if os.path.exists(MATERIAL_MAP) else {}
+    # Group faces by the material BO1 really draws each surface with (Husky's OBJ groups are
+    # named after decals for BO1's layered materials). Face -> surface via vertex ranges.
+    groups = {}
+    skipped = 0
+    if os.path.exists(SURFACE_MATERIALS) and os.path.exists(SURFACE_MAP):
+        bm = json.load(open(BRUSHMODELS))
+        surf_mat = json.load(open(SURFACE_MATERIALS))["surfaceMaterial"]
+        smap = json.load(open(SURFACE_MAP))
+        vert_t6 = np.full(len(V), "", dtype=object)
+        for si, surf in enumerate(bm["surfaces"]):
+            vert_t6[surf["vertexIndex"]:surf["vertexIndex"] + surf["vertexCount"]] = smap.get(str(surf_mat[si]), "")
+        F_all = np.concatenate([np.array(f, np.int64) for f in G.values()])
+        t6_of_face = vert_t6[F_all[:, 0]]
+        for t6 in set(t6_of_face):
+            sel = t6_of_face == t6
+            if t6:
+                groups[t6] = F_all[sel]
+            else:
+                skipped += int(sel.sum())
+    else:
+        for mat, faces in G.items():
+            if any(s in mat.lower() for s in SKIP_GFX) or mat not in mat_map:
+                skipped += len(faces)
+                continue
+            groups[mat_map[mat]] = np.array(faces, np.int64)
+    w = GlbWriter()
+    children, tri_total, placeholders = [], 0, 0
+    for t6, F in sorted(groups.items()):
+        mat = t6.split("/")[-1]
+        stype = surface_type(t6)
+        mi = w.material(t6, mat, {"name": t6})
+        F = F[keep_vertex[F].all(axis=1)]
+        if any(g in mat for g in GLOW_CARDS):
+            # BO1 darkens these with lighting; keep bulb-sized ones only.
+            Pf = V[F]
+            A = 0.5 * np.linalg.norm(np.cross(Pf[:, 1] - Pf[:, 0], Pf[:, 2] - Pf[:, 0]), axis=1)
+            F = F[A < 64]
+        if not len(F):
+            continue
+        # Split into chunks that stay under 65535 vertices and triangles each.
+        start = 0
+        while start < len(F):
+            end = min(len(F), start + 20000)
+            while True:
+                uniq, inv = np.unique(F[start:end].reshape(-1), return_inverse=True)
+                if len(uniq) <= 65535 or end - start <= 1:
+                    break
+                end = start + (end - start) // 2
+            local = inv.reshape(-1, 3)
+            m = w.mesh(V[uniq], N[uniq], local, mi, T[uniq], COL[uniq])
+            children.append(w.node(f"{mat}_{start}", {"type": stype}, mesh=m))
+            tri_total += end - start
+            start = end
+    # Kino's night sky: a cube of six unlit faces (tools/build_sky.py) around the whole map, so
+    # doorways and roof holes show sky instead of zm_transit's skybox.
+    sky_path = C.ex("sky.json")
+    if os.path.exists(sky_path):
+        sky = json.load(open(sky_path))
+        center = (V.min(axis=0) + V.max(axis=0)) / 2
+        R = float(np.max(V.max(axis=0) - V.min(axis=0))) / 2 + 2000
+        for face, info in sky.items():
+            c, u, v = (np.array(x, float) for x in info["axes"])
+            corners, uvs = [], []
+            for tu, tv in ((0, 0), (1, 0), (1, 1), (0, 1)):
+                d = c + (2 * tu - 1) * u + (2 * tv - 1) * v          # game-space direction
+                corners.append(to_gltf(d * R))
+                uvs.append((tu, tv))
+            P = np.array(corners, np.float32) + center
+            tris = [(0, 1, 2), (0, 2, 3), (0, 2, 1), (0, 3, 2)]
+            mi = w.material(info["material"], info["material"].split("/")[-1], {"name": info["material"]})
+            normals = np.tile(-to_gltf(c), (4, 1))
+            children.append(w.node(f"sky_{face}", {"type": "emissive_opaque"},
+                                   mesh=w.mesh(P, normals, tris, mi, np.array(uvs, np.float32), np.ones((4, 4), np.float32))))
+        mat_map_extra = [info["material"] for info in sky.values()]
+    else:
+        mat_map_extra = []
+
+    # Buyable doors: one gfx script_brushmodel per door part, linked to its collision entity.
+    _, door_parts = doors.collect(ents)
+    door_nodes = []
+    if door_parts and groups:
+        F_all = np.concatenate(list(groups.values()))
+        mat_of = np.concatenate([[t6] * len(f) for t6, f in groups.items()])
+        owner = vert_sub[F_all[:, 0]]
+        for sub, s in doors.SHIFT.items():   # doors.rebase moved these parts' origins
+            V_local[vert_sub == sub] += s
+        VL = to_gltf(V_local.astype(np.float32))
+        for sub, e in sorted(door_parts.items()):
+            sel = owner == sub
+            if not sel.any():
+                continue
+            kids = []
+            for t6 in sorted(set(mat_of[sel])):
+                Fp = F_all[sel & (mat_of == t6)]
+                uniq, inv = np.unique(Fp.reshape(-1), return_inverse=True)
+                mi = w.material(t6, t6.split("/")[-1], {"name": t6})
+                m = w.mesh(VL[uniq], N[uniq], inv.reshape(-1, 3), mi, T[uniq], COL[uniq])
+                kids.append(w.node(f"door_{sub}_{len(kids)}", {"model": "terrain"}, mesh=m))
+            extras = {"classname": "script_brushmodel", "model": "*", "GfxAndColLinkNumber": doors.link_number(sub)}
+            door_nodes.append(w.node(f"door_gfx_{sub}", extras, matrix=doors.placement(e, prop_matrix), children=kids))
+        children.append(w.node("Doors", children=door_nodes))
+    doors.GFX_LINKED = {int(w.nodes[i]["name"].split("_")[-1]) for i in door_nodes}
+
+    # Moonlight as the map's sun (lights characters/props). Without one the compiler writes a white
+    # sun at intensity 1000, far outside BO2's 0..32 range, which blows out zombies.
+    moon_color = MOON_COLOR
+    if C.MAP != "kino":
+        ws = next(e for e in ents if e.get("classname") == "worldspawn")
+        moon_color = tuple(vec(ws.get("suncolor", " ".join(map(str, MOON_COLOR)))))
+    moon = w.light("directional", moon_color, {"intensity": str(MOON_INTENSITY)})
+    tilt = np.radians(60)
+    Rm = np.array([[1, 0, 0], [0, np.cos(tilt), np.sin(tilt)], [0, -np.sin(tilt), np.cos(tilt)]])
+    children.append(w.node("moonlight", {"sunlight": True}, light=moon,
+                           matrix=[*Rm[:, 0], 0, *Rm[:, 1], 0, *Rm[:, 2], 0, 0, 2000, 0, 1]))
+
+    # Static props (T6 xmodels from build_props.py).
+    props = json.load(open(PROPS)) if os.path.exists(PROPS) else {"models": {}, "placements": []}
+    prop_nodes = [w.node(f"prop_{i}", {"xmodel": p["xmodel"]}, matrix=prop_matrix(p["origin"], p["angles"], p["scale"]))
+                  for i, p in enumerate(props["placements"])]
+    children.append(w.node("Props", children=prop_nodes))
+
+    w.save(os.path.join(OUT, "map_gfx.glb"), children)
+    print(f"gfx: {tri_total} tris in {len(children) - 1} meshes, {len(w.materials)} materials "
+          f"({placeholders} placeholder), skipped {skipped} tris, {len(prop_nodes)} props")
+    # The zone must list the new materials and xmodels so the linker loads them from zone_raw.
+    zone = os.path.join(C.BUILD, "zone_source/zm_transit.zone")
+    lines = [l for l in open(zone).read().splitlines()
+             if not l.startswith("material,kino/") and not l.startswith("xmodel,kino_")]
+    lines += [f"material,{m}" for m in sorted(set(mat_map.values()) | set(mat_map_extra))]
+    lines += [f"xmodel,{m}" for m in sorted(set(props["models"].values()))]
+    open(zone, "w").write("\n".join(lines) + "\n")
+
+
+def prop_matrix(origin, angles, scale):
+    """Column-major glTF matrix for a CoD (pitch, yaw, roll) placement."""
+    R = angles_matrix(angles)                              # model X/Y/Z -> game space
+    M = np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]], float)  # game -> glTF
+    A = M @ R @ M.T * scale
+    t = to_gltf(origin)
+    return [*A[:, 0], 0, *A[:, 1], 0, *A[:, 2], 0, *t, 1]
+
+
+def build_col(ents):
+    clip = json.load(open(CLIP))
+    w = GlbWriter()
+    roots = []
+
+    # World brushes, plus static brush models (exploder chunks, roof sections...) moved into place.
+    # Doors, window boards and triggers stay out while the map is fully open.
+    place = brushmodel_placements(ents)
+    # BO1's window 'clip' pieces (monster clip, removed as boards break) become permanent player
+    # clip, so players can't walk out through an unboarded window while zombies still climb in.
+    window_clips = {int(e["model"][1:]): (angles_matrix(vec(e.get("angles", "0 0 0"))), np.array(vec(e["origin"])))
+                    for e in ents if e.get("script_noteworthy") == "clip" and re.match(r"pf\d+_auto1$", e.get("targetname", ""))}
+    brush_nodes = []
+    for b in clip["brushes"]:
+        if len(b["hull"]) < 4:
+            continue
+        H = np.array(b["hull"], np.float64)
+        contents = b["contents"]
+        if b["submodel"] in window_clips:
+            R, o = window_clips[b["submodel"]]
+            H = H @ R.T + o
+            contents = 0x10000 | 0x8000000  # playerclip | detail
+        elif b["submodel"] != 0:
+            pl = place.get(b["submodel"])
+            if pl is None:
+                continue
+            H = H @ pl[0].T + pl[1]
+        mi = col_material(w, contents, b["surfaceFlags"])
+        P = to_gltf(H.astype(np.float32))
+        tris = [(0, i, i + 1) for i in range(1, len(P) - 1)]
+        m = w.mesh(P, np.tile([0, 1, 0], (len(P), 1)), tris, mi)
+        brush_nodes.append(w.node(f"brush_{b['index']}", {"model": "brush"}, mesh=m))
+    roots.append(w.node("Brushes", children=brush_nodes))
+
+    # Terrain triangles grouped by clipmap material, trimmed to the engine limit by dropping the smallest.
+    # Triangles owned by brush models are entity-local: move static ones into place, drop the rest.
+    verts = np.array(clip["verts"], np.float64)
+    tris = np.array(clip["tris"], np.int64)
+    tmat = np.array(clip["triMaterial"], np.int64)
+    tsub = np.array(clip.get("triSubmodel", [0] * len(tris)), np.int64)
+    P3 = verts[tris]                                   # (n,3,3) per-triangle corners
+    usable = np.ones(len(tris), bool)
+    for sub in np.unique(tsub[tsub > 0]):
+        sel = tsub == sub
+        pl = place.get(int(sub))
+        if pl is None:
+            usable[sel] = False
+        else:
+            P3[sel] = P3[sel] @ pl[0].T + pl[1]
+    a, b_, c = P3[:, 0], P3[:, 1], P3[:, 2]
+    area = 0.5 * np.linalg.norm(np.cross(b_ - a, c - a), axis=1)
+    area[~usable] = -1
+    keep = np.argsort(-area)[:MAX_TERRAIN_TRIS]
+    keep = keep[area[keep] > 1e-4]
+    terrain_nodes = []
+    mats = clip["materials"]
+    for mat_idx in np.unique(tmat[keep]):
+        sel = keep[tmat[keep] == mat_idx]
+        if mat_idx >= 0:
+            cm = mats[mat_idx]
+            mi = col_material(w, cm["contentFlags"], cm["surfaceFlags"])
+        else:
+            mi = col_material(w, 1, 0)
+        P = to_gltf(P3[sel][:, ::-1].reshape(-1, 3).astype(np.float32))  # compiler reverses winding again
+        m = w.mesh(P, np.tile([0, 1, 0], (len(P), 1)), np.arange(len(P)).reshape(-1, 3), mi)
+        terrain_nodes.append(w.node(f"terrain_{mat_idx}", {"model": "terrain"}, mesh=m))
+    roots.append(w.node("Terrain", children=terrain_nodes))
+    print(f"col: {len(brush_nodes)} brushes, {len(keep)}/{len(tris)} terrain tris, {len(w.materials)} materials")
+
+    # Entities
+    start = next(e for e in ents if e.get("classname") == "info_player_start")
+    roots.append(w.node("worldspawn", {"classname": "worldspawn", "skyboxmodel": "skybox_zm_transit", "gravity": "800"},
+                        translation=to_gltf(vec(start["origin"]))))
+    roots.append(w.node("intermission", {"classname": "mp_global_intermission"},
+                        matrix=yaw_matrix(vec(start["origin"]), vec(start.get("angles", "0 0 0"))[1])))
+
+    # Kino starts players on the lobby teleporter pad (the pad's return points), not on initial_spawn_points.
+    spawns = sorted((e for e in ents if e.get("targetname", "").startswith("theater_teleport_player")),
+                    key=lambda e: e["targetname"])
+    if not spawns:
+        spawns = [e for e in ents if e.get("targetname") == "initial_spawn_points"]
+    sp_nodes = [w.node(f"spawn_{i}", {"spawnpoint": SPAWN_GROUP},
+                       matrix=yaw_matrix(vec(e["origin"]), vec(e.get("angles", "0 0 0"))[1]))
+                for i, e in enumerate(spawns)]
+    roots.append(w.node("Spawnpoints", children=sp_nodes))
+
+    # Scenery script models (curtain, chandeliers, trap lights...), kept as entities for GSC.
+    props = json.load(open(PROPS)) if os.path.exists(PROPS) else {}
+    sm_nodes = []
+    for i, p in enumerate(props.get("script_models", [])):
+        extras = {"classname": "script_model", "model": p["xmodel"]}
+        for key in ("targetname", "script_noteworthy"):
+            if p.get(key):
+                extras[key] = p[key]
+        if p["model"] == "zombie_coast_bearpile":
+            extras["targetname"] = "kino_box_pile"  # hidden at the box's current spot by GSC
+        sm_nodes.append(w.node(f"script_model_{i}", extras, matrix=prop_matrix(p["origin"], p["angles"], p["scale"])))
+    roots.append(w.node("ScriptModels", children=sm_nodes))
+
+    pn = [e for e in ents if e.get("classname") == "node_pathnode"]
+    # Per-node height fixes (keyed by BO1 origin): e.g. Kino's VIP room nodes float 47-60 above the floor.
+    zfix = json.load(open(C.ex("node_z_overrides.json")))["z"] if os.path.exists(C.ex("node_z_overrides.json")) else {}
+
+    def node_origin(e):
+        o = vec(e["origin"])
+        if e["origin"] in zfix:
+            o[2] = zfix[e["origin"]]
+        return o
+    pn_nodes = [w.node(f"pathnode_{i}", {"classname": "node_pathnode"}, translation=to_gltf(node_origin(e)))
+                for i, e in enumerate(pn)]
+    if zfix:
+        print(f"pathnodes: {sum(e['origin'] in zfix for e in pn)} heights corrected")
+    if C.MAP == "sth":
+        _, parts = doors.collect(ents)
+        door_boxes = []
+        for sub, e in parts.items():
+            hs = [np.array(b["hull"]) for b in clip["brushes"] if b["submodel"] == sub and b["hull"]]
+            if hs:
+                H = np.vstack(hs) @ angles_matrix(vec(e.get("angles", "0 0 0"))).T + vec(e.get("origin", "0 0 0"))
+                door_boxes.append((H.min(0), H.max(0)))
+        extra = gameplay.densify_pathnodes(np.array([vec(e["origin"]) for e in pn]), clip, avoid=door_boxes)
+        pn_nodes += [w.node(f"pathnode_x{i}", {"classname": "node_pathnode"}, translation=to_gltf(p))
+                     for i, p in enumerate(extra)]
+        print(f"pathnodes: +{len(extra)} fill-in nodes")
+        # Window closets: BO1 only put path nodes in the spawn closets of floors 1-2 (above that, the only
+        # node out there is the window's climb node). BO1 zombies walked to the window regardless; BO2
+        # zombies with no node near their spawn can't path and stand in the closet. Add one per spawner,
+        # 72 units towards its window's node, as BO1 placed them on floors 1-2.
+        bo1_nodes = [e for e in ents if e.get("classname", "").startswith("node_") and "origin" in e]
+        have = np.array([vec(e["origin"]) for e in pn] + [list(p) for p in extra], float)
+        closet = []
+        for e in ents:
+            if e.get("classname") not in gameplay.ZOMBIE_SPAWNER_CLASSES or "origin" not in e:
+                continue
+            s = np.array(vec(e["origin"]), float)
+            if np.linalg.norm(have - s, axis=1).min() <= 150:
+                continue
+            near = min(bo1_nodes, key=lambda n: np.linalg.norm(np.array(vec(n["origin"]), float) - s))
+            if near.get("classname") != "node_negotiation_begin":
+                continue  # not a window-closet spawner (e.g. STH's riser spawners parked outside the map)
+            d = (np.array(vec(near["origin"]), float) - s)[:2]
+            if not 1 < np.linalg.norm(d) <= 250:
+                continue
+            p = s.copy()
+            p[:2] += d / np.linalg.norm(d) * 72
+            p[2] += 5
+            closet.append(p)
+        pn_nodes += [w.node(f"pathnode_c{i}", {"classname": "node_pathnode"}, translation=to_gltf(p))
+                     for i, p in enumerate(closet)]
+        print(f"pathnodes: +{len(closet)} window-closet nodes")
+    roots.append(w.node("Pathnodes", children=pn_nodes))
+
+    # Buyable doors: collision parts (linked to gfx by number) and their buy triggers.
+    triggers, door_parts = doors.collect(ents)
+    gfx_linked = set(getattr(doors, "GFX_LINKED", set()))
+    door_mat = {}
+    dnodes = []
+
+    def local_brush_nodes(sub, prefix):
+        kids = []
+        for b in clip["brushes"]:
+            if b["submodel"] == sub and len(b["hull"]) >= 4:
+                key = (b["contents"], b["surfaceFlags"])
+                if key not in door_mat:
+                    door_mat[key] = col_material(w, *key)
+                H = to_gltf((np.array(b["hull"]) + doors.SHIFT.get(sub, 0)).astype(np.float32))
+                m = w.mesh(H, np.tile([0, 1, 0], (len(H), 1)), [(0, i, i + 1) for i in range(1, len(H) - 1)], door_mat[key])
+                kids.append(w.node(f"{prefix}_{b['index']}", {"model": "brush"}, mesh=m))
+        return kids
+
+    for sub, e in sorted(door_parts.items()):
+        extras = {"classname": "script_brushmodel", "model": "*"}
+        extras.update({k: e[k] for k in doors.PART_KEYS if k in e})
+        kids = local_brush_nodes(sub, f"doorcol_{sub}")
+        if sub in gfx_linked:
+            extras["GfxAndColLinkNumber"] = doors.link_number(sub)
+        elif not kids:
+            continue
+        dnodes.append(w.node(f"door_col_{sub}", extras, matrix=doors.placement(e, prop_matrix), children=kids or None))
+    seen = set()
+    for t in triggers:
+        sub = int(t["model"][1:])
+        if sub in seen:
+            continue
+        seen.add(sub)
+        kids = local_brush_nodes(sub, f"doortrig_{sub}")
+        if kids:
+            extras = {"classname": "trigger_use", "model": "*"}
+            extras.update({k: t[k] for k in doors.TRIGGER_KEYS if k in t})
+            dnodes.append(w.node(f"door_trig_{sub}", extras, matrix=doors.placement(t, prop_matrix), children=kids))
+    roots.append(w.node("Doors", children=dnodes))
+    print(f"doors: {len(door_parts)} parts ({len(gfx_linked)} visible), {len(seen)} buy triggers")
+
+    # Gameplay entities: zones, spawn spots, windows, traversals, respawn points (tools/gameplay.py).
+    zone_mat = w.material("zone", "zone_volume", {"contentflags": "detail", "surfaceflags": "nodraw, nonsolid"})
+    by_model = {e["model"]: e for e in ents if e.get("model", "").startswith("*")}
+    gp_nodes = []
+
+    def add_entity(keys, origin, angles):
+        gp_nodes.append(w.node(f"gp_{len(gp_nodes)}", dict(keys), matrix=prop_matrix(origin, angles, 1.0)))
+
+    def add_volume(keys, sub):
+        e = by_model.get(f"*{sub}", {})
+        R = angles_matrix(vec(e.get("angles", "0 0 0")))
+        o = np.array(vec(e.get("origin", "0 0 0")))
+        kids = []
+        for b in clip["brushes"]:
+            if b["submodel"] == sub and len(b["hull"]) >= 4:
+                H = to_gltf((np.array(b["hull"]) @ R.T + o).astype(np.float32))
+                m = w.mesh(H, np.tile([0, 1, 0], (len(H), 1)), [(0, i, i + 1) for i in range(1, len(H) - 1)], zone_mat)
+                kids.append(w.node(f"vol_{sub}_{b['index']}", {"model": "brush"}, mesh=m))
+        if kids:
+            gp_nodes.append(w.node(f"gp_{len(gp_nodes)}", dict(keys, model="*"), children=kids))
+
+    stats = gameplay.build(ents, add_entity, add_volume)
+
+    def add_trigger(keys, bo1_trigger):
+        sub = int(bo1_trigger["model"][1:])
+        kids = local_brush_nodes(sub, f"trig_{sub}")
+        if kids:
+            gp_nodes.append(w.node(f"gp_{len(gp_nodes)}", dict(keys, model="*"),
+                                   matrix=doors.placement(bo1_trigger, prop_matrix), children=kids))
+
+    stats.update(gameplay.build_economy(ents, add_entity, add_trigger))
+    roots.append(w.node("Gameplay", children=gp_nodes))
+    print("gameplay:", ", ".join(f"{v} {k}" for k, v in stats.items()))
+    print(f"ents: {len(sp_nodes)} player spawns, {len(pn_nodes)} path nodes")
+
+    w.save(os.path.join(OUT, "map_col.glb"), roots)
+
+
+if __name__ == "__main__":
+    os.makedirs(OUT, exist_ok=True)
+    ents = load_ents()
+    shifted = doors.rebase(ents) if C.MAP == "sth" else {}  # Kino's doors are left as they are
+    if shifted:
+        print(f"doors: {len(shifted)} part origins moved to their buy triggers' height")
+    build_gfx(ents)  # first: the collision build links door parts to their gfx entities
+    build_col(ents)
