@@ -130,7 +130,10 @@ def template_for(alias):
         return "wpn_mp40_fire_plr_decay"
     if "fire" in a or "shot" in a:
         return "wpn_mp40_fire_plr" if "plr" in a else "wpn_mp40_fire_npc"
-    return "fly_mp40_mag_out_plr"
+    # Reload/foley: a 3D row. BO1 plays the same alias for the viewmodel and for other players' world
+    # model, and the 2D fly_mp40_mag_out_plr put every teammate's reload in your ears (6 Dec). On your
+    # own player a 3D sound is at distance 0, so it still plays at full volume.
+    return "fly_assault_raise_npc"
 
 
 def weapon_aliases(fields):

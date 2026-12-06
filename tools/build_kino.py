@@ -470,6 +470,11 @@ def build_col(ents):
             continue
         H = np.array(b["hull"], np.float64)
         contents = b["contents"]
+        if C.MAP == "derberg" and contents & 0x2080 == 0x2080 and not contents & 0x10001:
+            # BO1's 0x2080 clip brushes stopped players and AI there (stair ramps, door bands, tall clip over
+            # railings). As BO2 bullet clip they did the reverse: dogs climbed the raw steps and got stuck,
+            # shots couldn't go down stairs or over rails (6 Dec). Player + zombie clip, bullets pass.
+            contents = (contents & ~0x2080) | 0x10000 | 0x20000 | 0x8000000
         if b["submodel"] in window_clips:
             R, o = window_clips[b["submodel"]]
             H = H @ R.T + o
@@ -703,6 +708,9 @@ def build_col(ents):
     gfx_linked = set(getattr(doors, "GFX_LINKED", set()))
     door_mat = {}
     dnodes = []
+    door_bounds = {}
+    if os.path.exists(BRUSHMODELS):
+        door_bounds = {m["index"]: (m["mins"], m["maxs"]) for m in json.load(open(BRUSHMODELS))["models"]}
 
     def local_brush_nodes(sub, prefix, solid=False):
         kids = []
@@ -719,6 +727,20 @@ def build_col(ents):
                 H = to_gltf((np.array(b["hull"]) + doors.SHIFT.get(sub, 0)).astype(np.float32))
                 m = w.mesh(H, np.tile([0, 1, 0], (len(H), 1)), [(0, i, i + 1) for i in range(1, len(H) - 1)], door_mat[key])
                 kids.append(w.node(f"{prefix}_{b['index']}", {"model": "brush"}, mesh=m))
+        bnd = door_bounds.get(sub)
+        if solid and bnd is not None:
+            # A door panel blocks with its whole slab: Der Berg's first-room doors are 140x240 panels whose
+            # BO1 collision is a few bullet-only bits (one has a band plus clip tris), so players walked
+            # through them in BO2 (6 Dec). Thin parts only (panels, bars), never big scenery chunks.
+            lo, hi = np.array(bnd[0], np.float64), np.array(bnd[1], np.float64)
+            if (hi - lo).min() <= 32 and (hi - lo).max() >= 48:
+                key = ("doorslab", 0)
+                if key not in door_mat:
+                    door_mat[key] = col_material(w, 0x1 | 0x8000000, 0)
+                C8 = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+                H = to_gltf((C8 + doors.SHIFT.get(sub, 0)).astype(np.float32))
+                m = w.mesh(H, np.tile([0, 1, 0], (len(H), 1)), [(0, i, i + 1) for i in range(1, len(H) - 1)], door_mat[key])
+                kids.append(w.node(f"{prefix}_slab", {"model": "brush"}, mesh=m))
         return kids
 
     for sub, e in sorted(door_parts.items()):
@@ -824,6 +846,23 @@ def build_col(ents):
     def add_trigger(keys, bo1_trigger):
         sub = int(bo1_trigger["model"][1:])
         kids = local_brush_nodes(sub, f"trig_{sub}")
+        bs = [b for b in clip["brushes"] if b["submodel"] == sub and len(b["hull"]) >= 4]
+        if keys.get("classname") == "trigger_use" and bs:
+            # Tiny BO1 use triggers sit inside their (now solid) switch boxes: Der Berg's zapper handle
+            # trigger is 15x21x17 inside zombie_zapper_wall_control, so no prompt ever showed (6 Dec).
+            # Grow them to a 48-unit box around their centre.
+            Hs = np.concatenate([np.array(b["hull"], np.float64) for b in bs])
+            lo, hi = Hs.min(0), Hs.max(0)
+            if (hi - lo).min() < 32:
+                c, half = (lo + hi) / 2, np.maximum((hi - lo) / 2, 24.0)
+                lo, hi = c - half, c + half
+                key = (bs[0]["contents"], bs[0]["surfaceFlags"])
+                if key not in door_mat:
+                    door_mat[key] = col_material(w, *key)
+                C8 = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+                H = to_gltf((C8 + doors.SHIFT.get(sub, 0)).astype(np.float32))
+                m = w.mesh(H, np.tile([0, 1, 0], (len(H), 1)), [(0, i, i + 1) for i in range(1, len(H) - 1)], door_mat[key])
+                kids = [w.node(f"trig_{sub}_grown", {"model": "brush"}, mesh=m)]
         if kids:
             gp_nodes.append(w.node(f"gp_{len(gp_nodes)}", dict(keys, model="*"),
                                    matrix=doors.placement(bo1_trigger, prop_matrix), children=kids))
