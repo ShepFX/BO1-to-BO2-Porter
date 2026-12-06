@@ -72,8 +72,11 @@ def bo2_animscript(bo1, drop=None):
     if bo1 == "zombie_jump_up_to_climb" and C.MAP == "derberg":
         # Der Berg's climb-ups are all 96 high. BO2's zm_jump_up_to_climb doesn't reach the ledge (zombies
         # jumped up and fell back down, 6 Dec); Nuketown's soldier ASD has exact jump-ups: smallest that clears it.
+        # Round UP with margin: BO1's node heights understate the climb (Der Berg's teleporter room: nodes
+        # say 96, ground to floor is ~104), and a jump that ends short leaves the zombie inside the floor
+        # (stuck under the tiles, 6 Dec); one that ends high just drops onto the ledge.
         h = -drop if drop is not None else 96
-        ups = [u for u in BO2_UPS if u >= h - 8]
+        ups = [u for u in BO2_UPS if u >= h + 8]
         return f"zm_jump_up_{min(ups) if ups else max(BO2_UPS)}"
     m = re.match(r"zombie_jump_down_(\d+)", bo1 or "")
     if m:

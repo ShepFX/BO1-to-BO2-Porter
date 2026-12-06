@@ -423,16 +423,28 @@ def build_col(ents):
         print(f"WARNING: {dropped_walk} walkable terrain tris dropped by the cap")
     terrain_nodes = []
     mats = clip["materials"]
+    # BO1 bakes prop/detail collision as clipshot+clipmissile triangles (0x2080, bullets only); its solid
+    # collision came from the models, which BO2 maps built here don't get. Upward/downward faces of those
+    # become solid too, so platforms and ledges hold zombies and players (6 Dec: zombies sank into Der
+    # Berg's teleporter pads after climbing on). Walls stay bullet-only: no invisible walls.
+    flat_face = np.abs(nz) > 0.7
+    made_solid = 0
     for mat_idx in np.unique(tmat[keep]):
-        sel = keep[tmat[keep] == mat_idx]
-        if mat_idx >= 0:
-            cm = mats[mat_idx]
-            mi = col_material(w, cm["contentFlags"], cm["surfaceFlags"])
-        else:
-            mi = col_material(w, 1, 0)
-        P = to_gltf(P3[sel][:, ::-1].reshape(-1, 3).astype(np.float32))  # compiler reverses winding again
-        m = w.mesh(P, np.tile([0, 1, 0], (len(P), 1)), np.arange(len(P)).reshape(-1, 3), mi)
-        terrain_nodes.append(w.node(f"terrain_{mat_idx}", {"model": "terrain"}, mesh=m))
+        sel_all = keep[tmat[keep] == mat_idx]
+        cm = mats[mat_idx] if mat_idx >= 0 else {"contentFlags": 1, "surfaceFlags": 0}
+        groups = [(sel_all, cm["contentFlags"])]
+        if C.MAP == "derberg" and cm["contentFlags"] & 0x2080 == 0x2080 and not cm["contentFlags"] & 0x10001:
+            groups = [(sel_all[~flat_face[sel_all]], cm["contentFlags"]), (sel_all[flat_face[sel_all]], cm["contentFlags"] | 1)]
+            made_solid += int(flat_face[sel_all].sum())
+        for gi, (sel, flags) in enumerate(groups):
+            if not len(sel):
+                continue
+            mi = col_material(w, flags, cm["surfaceFlags"])
+            P = to_gltf(P3[sel][:, ::-1].reshape(-1, 3).astype(np.float32))  # compiler reverses winding again
+            m = w.mesh(P, np.tile([0, 1, 0], (len(P), 1)), np.arange(len(P)).reshape(-1, 3), mi)
+            terrain_nodes.append(w.node(f"terrain_{mat_idx}_{gi}", {"model": "terrain"}, mesh=m))
+    if made_solid:
+        print(f"col: {made_solid} flat bullet-only terrain tris made solid")
     roots.append(w.node("Terrain", children=terrain_nodes))
     print(f"col: {len(brush_nodes)} brushes, {len(keep)}/{len(tris)} terrain tris, {len(w.materials)} materials")
 
@@ -488,11 +500,13 @@ def build_col(ents):
         if e["origin"] in zfix:
             o[2] = zfix[e["origin"]]
         return o
-    pn_nodes = [w.node(f"pathnode_{i}", {"classname": "node_pathnode"}, translation=to_gltf(node_origin(e)))
-                for i, e in enumerate(pn)]
     if pathdata.available():
-        pn_nodes = []  # compiled into the map (BSP/pathdata.json), no node entities
-        print("pathnodes: compiled path network, node entities skipped")
+        # Compiled path network: node entities are written after gameplay, in the compiled order
+        # (see below). Creating writer nodes here would export them even if dropped from the tree.
+        pn_nodes = []
+    else:
+        pn_nodes = [w.node(f"pathnode_{i}", {"classname": "node_pathnode"}, translation=to_gltf(node_origin(e)))
+                    for i, e in enumerate(pn)]
     if zfix:
         print(f"pathnodes: {sum(e['origin'] in zfix for e in pn)} heights corrected")
     if C.MAP == "sth":
@@ -533,7 +547,8 @@ def build_col(ents):
         pn_nodes += [w.node(f"pathnode_c{i}", {"classname": "node_pathnode"}, translation=to_gltf(p))
                      for i, p in enumerate(closet)]
         print(f"pathnodes: +{len(closet)} window-closet nodes")
-    roots.append(w.node("Pathnodes", children=pn_nodes))
+    if not pathdata.available():
+        roots.append(w.node("Pathnodes", children=pn_nodes))
 
     # Buyable doors: collision parts (linked to gfx by number) and their buy triggers.
     triggers, door_parts = doors.collect(ents)
@@ -642,7 +657,19 @@ def build_col(ents):
     # One cube map for the map's reflection probe (the fork used a 2D image: green reflections).
     reflection_probe.write(os.path.join(C.BUILD, f"zone_raw/{C.T6}/images/_reflection_probe0.dds"))
     if pathdata.available():
-        pathdata.build(ents, gameplay.PATH_WINDOWS, gameplay.bo2_animscript, os.path.join(OUT, "pathdata.json"))
+        pd = pathdata.build(ents, gameplay.PATH_WINDOWS, gameplay.bo2_animscript, os.path.join(OUT, "pathdata.json"))
+        # Stock maps list every compiled node again as a node entity, in the same order; the game pairs
+        # them by index and keeps only as many compiled nodes as there are node entities (6 Dec: 1520
+        # entities cut Der Berg's 1664 nodes and lost 5 window climbs).
+        node_cls = {1: "node_pathnode", 17: "node_negotiation_begin", 18: "node_negotiation_end"}
+        for i, n in enumerate(pd["nodes"]):
+            keys = {"classname": node_cls.get(n["type"], "node_pathnode")}
+            for k in ("targetname", "target", "animscript", "script_noteworthy", "script_linkName"):
+                if n.get(k):
+                    keys[k] = n[k]
+            pn_nodes.append(w.node(f"pathnode_{i}", keys, matrix=prop_matrix(np.array(n["origin"]), np.array([0, n["angle"], 0]), 1.0)))
+        print(f"pathnodes: {len(pn_nodes)} node entities in compiled order")
+        roots.append(w.node("Pathnodes", children=pn_nodes))
 
     def add_trigger(keys, bo1_trigger):
         sub = int(bo1_trigger["model"][1:])
