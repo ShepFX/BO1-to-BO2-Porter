@@ -140,4 +140,4 @@ def fix_all(images_dir):
 
 if __name__ == "__main__":
     import mapcfg as C
-    fix_all(os.path.join(C.BUILD, "zone_raw/zm_transit/images"))
+    fix_all(os.path.join(C.BUILD, f"zone_raw/{C.T6}/images"))

@@ -11,7 +11,7 @@ import mapcfg as C
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRATCH = os.path.join(ROOT, "scratch-ai")
-ZONE = os.path.join(C.BUILD, "zone_source/zm_transit.zone")
+ZONE = os.path.join(C.BUILD, f"zone_source/{C.T6}.zone")
 BEGIN, END = "// --- special round AI (tools/ai_assets.py) ---", "// --- end special round AI ---"
 
 # name: (source zone listing, dumped folder, animtree, extra assets)

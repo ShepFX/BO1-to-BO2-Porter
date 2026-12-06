@@ -17,6 +17,11 @@ BO1_ZONES = os.path.join(C.BO1_DIR, "zone/Common")
 # Searched in order, as BO1 layers them: the mod's own bank, then BO1's common zombies bank (the stock
 # guns' sounds: FAMAS, HK21, M60, Mac 10, silenced Commando/AUG/L96A1, Pack-a-Punch layers...).
 BANKS = [(MOD_FF, "sth.all"), (os.path.join(BO1_ZONES, "common_zombie.ff"), "zmb_common.all")]
+if C.MAP == "derberg":
+    # Der Berg's mod bank, BO1's zombies bank, and BO1 multiplayer's (Enfield and Uzi are MP guns).
+    BANKS = [(os.path.join(os.path.dirname(C.BO1_DIR), "Derberg", "mod.ff"), "derberg.all"),
+             (os.path.join(BO1_ZONES, "common_zombie.ff"), "zmb_common.all"),
+             (os.path.join(BO1_ZONES, "common_mp.ff"), "mpl_common.all")]
 PREFIX = "b1_"
 OUT = os.path.join(C.EXTRACT, "snd", "bo1wpn")
 ZONE_CACHE = os.path.join(C.ROOT, "scratch-weapons", "bo1zones")
@@ -47,7 +52,9 @@ def bank():
         os.makedirs(ZONE_CACHE, exist_ok=True)
         parsed = []
         for ff, name in BANKS:
-            cache = os.path.join(ZONE_CACHE, os.path.basename(ff) + ".bin")
+            # (mod.ff names repeat across mods: keep each mod's folder in the cache name)
+            stem = os.path.basename(ff) if os.path.basename(ff) != "mod.ff" else os.path.basename(os.path.dirname(ff)) + "_mod.ff"
+            cache = os.path.join(ZONE_CACHE, stem + ".bin")
             if not os.path.exists(cache):
                 open(cache, "wb").write(zlib.decompress(open(ff, "rb").read()[12:]))
             b, stats = bo1_sndbank.parse(open(cache, "rb").read(), name)
@@ -158,6 +165,8 @@ def rows(weapon_files):
             if not var.file or var.file[0] != "loaded":
                 continue
             snd = var.file[1]
+            if not snd.name:
+                continue
             wav = os.path.join(OUT, re.sub(r"[^A-Za-z0-9_]+", "_", snd.name.replace("sound\\", "")[:-4]) + ".wav")
             if not decode(snd, wav):
                 continue

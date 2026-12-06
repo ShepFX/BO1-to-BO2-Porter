@@ -24,11 +24,26 @@ if C.MAP == "sth":
     SPECIAL_SPAWNERS = [k for k in SPECIAL_SPAWNERS if k["classname"] != "actor_zombie_dog"] + [
         {"classname": "actor_zm_alcatraz_brutus", "script_noteworthy": "brutus_zombie_spawner", "spawnflags": "1",
          "model": "c_zom_cellbreaker_fb"}]
+if C.MAP == "derberg":
+    # Derberg: Nuketown's German soldier zombies + hellhounds (aitypes zm_nuked_basic_02 / zm_nuked_dog are
+    # linked into zm_derberg.zone from zm_nuked.ff). Actors without their aitype crash the server at spawn.
+    SPECIAL_SPAWNERS = [
+        {"classname": "actor_zm_nuked_basic_02", "model": "c_zom_dlc0_zom_sol_body1", "export": "2", "spawnflags": "3",
+         "script_noteworthy": "zombie_spawner", "script_disable_bleeder": "1", "script_forcespawn": "1", "count": "9999"},
+        {"classname": "actor_zm_nuked_dog", "model": "zombie_wolf", "export": "4", "spawnflags": "17",
+         "script_noteworthy": "zombie_dog_spawner"},
+    ]
 SPECIAL_TAGS = "dog_location leaper_location mechz_location" + (" brutus_location" if C.MAP == "sth" else "")
 ZBARRIER_TEMPLATE = C.ex("zbarrier_template.json")
+# {window target: True if its opening has no ledge} from tools/derberg window survey (window_flat.json).
+WINDOW_FLAT = json.load(open(C.ex("window_flat.json"))) if os.path.exists(C.ex("window_flat.json")) else {}
 
 # BO1 traversal animscripts -> BO2 equivalents available in zm_transit's anim set.
 BO2_DROPS = [48, 96, 127, 190, 222]
+if C.MAP == "derberg":
+    # Derberg's zombies are Nuketown soldiers: their ASD (zm_nuked_basic) only has these jump-downs
+    # (48/190/222 are commented out there -> those traversals failed and zombies stood at ledges). 6 Dec
+    BO2_DROPS = [40, 72, 96, 127, 176]
 ZOMBIE_SPAWNER_CLASSES = ("actor_zombie_ger_zombie", "actor_char_zombie_motd")
 # Stairway to Hell parks its riser spawners off-map (risers come from the *_rise structs only).
 RISER_SPAWNERS_AS_SPOTS = C.MAP != "sth"
@@ -51,6 +66,9 @@ def bo2_animscript(bo1, drop=None):
     one that fits (a short fall afterwards is harmless)."""
     if bo1 == "zombie_mantle_over_40":
         return "zm_mantle_over_40"
+    if bo1 == "zombie_jump_up_to_climb" and C.MAP == "derberg":
+        # BO2 Nuketown's climb-up (the soldier zombies' own ASD has it); script from zm_nuked.ff (6 Dec)
+        return "zm_jump_up_to_climb"
     m = re.match(r"zombie_jump_down_(\d+)", bo1 or "")
     if m:
         h = drop if drop is not None else int(m.group(1))
@@ -94,7 +112,7 @@ def vec(s):
     return np.array([float(x) for x in s.split()], float)
 
 
-def build(ents, add_entity, add_volume):
+def build(ents, add_entity, add_volume, add_solid=None):
     """add_entity(keys, origin, angles); add_volume(keys, submodel_index) for brush entities."""
     by_target = {}
     for e in ents:
@@ -104,13 +122,20 @@ def build(ents, add_entity, add_volume):
 
     # --- Zones: BO1 info_volumes -> BO2 info_volumes targeting '<zone>_spawns' ---------------
     zone_of_group = {}
+
+    def is_zone_volume(e):
+        # BO1's zone manager finds volumes by targetname alone; some maps (Derberg) leave
+        # script_noteworthy unset on part of them.
+        if e.get("classname") != "info_volume" or "model" not in e:
+            return False
+        return e.get("script_noteworthy") == "player_volume" or (C.MAP == "derberg" and e.get("targetname", "").endswith("_zone"))
     for e in ents:
-        if e.get("classname") == "info_volume" and e.get("script_noteworthy") == "player_volume":
+        if is_zone_volume(e):
             zone = e["targetname"]
             zone_of_group[e.get("target", "")] = zone
             add_volume({"classname": "info_volume", "targetname": zone, "target": f"{zone}_spawns",
                         "script_noteworthy": "player_volume"}, int(e["model"][1:]))
-    stats["zone volumes"] = sum(1 for e in ents if e.get("classname") == "info_volume" and e.get("script_noteworthy") == "player_volume")
+    stats["zone volumes"] = sum(1 for e in ents if is_zone_volume(e))
 
     # --- Windows: exterior_goal -> zbarrier + repair struct + climb nodes ------------------------
     # Rebuilt to zm_transit's exact layout along the barrier's inward direction d. The zbarrier
@@ -145,23 +170,45 @@ def build(ents, add_entity, add_volume):
         B_board = np.array([board[0], board[1], floor_z + 4]) - 30 * d
         B = np.array([board[0], board[1], min(floor_z, vec(begin["origin"])[2] - 8) + 4]) - 30 * d
         ang = np.array([0, yaw, 0])
-        add_entity({"classname": "script_struct", "targetname": "exterior_goal", "target": g["target"],
-                    "script_string": bid}, B - 3 * d - [0, 0, 4], ang)
+        goal_keys = {"classname": "script_struct", "targetname": "exterior_goal", "target": g["target"], "script_string": bid}
+        if WINDOW_FLAT.get(g["target"], False):
+            goal_keys["script_parameters"] = "walk_in"  # patched _zm_spawner: open the clip, no climb anim
+        add_entity(goal_keys, B - 3 * d - [0, 0, 4], ang)
+        if add_solid and clip is not None and C.MAP == "derberg" and clip.get("model", "").startswith("*"):
+            # BO2 finds the window clip among the goal's targets (script_noteworthy "clip").
+            # spawnflags 1 = DYNAMIC_PATH: without it connectpaths() does nothing, the path network stays cut
+            # at every window and zombies that got in stand still until a player is close (6 Dec).
+            if add_solid({"classname": "script_brushmodel", "targetname": g["target"], "script_noteworthy": "clip",
+                          "spawnflags": "1"},
+                         int(clip["model"][1:])):
+                stats["window clips"] = stats.get("window clips", 0) + 1
         add_entity(dict(template, targetname=g["target"], script_string=bid), B_board, ang)
         add_entity({"classname": "script_struct", "targetname": g["target"], "script_string": bid,
                     "radius": "36", "height": "64"}, B + 44 * d - [0, 0, 8], ang)
         end_name = f"{g['target']}_climb_end"
-        add_entity({"classname": "node_negotiation_begin", "targetname": g["target"], "target": end_name,
-                    "animscript": "zm_mantle_over_40", "script_string": bid}, B, ang)
-        add_entity({"classname": "node_negotiation_end", "targetname": end_name}, B + 80 * d, ang)
+        if not WINDOW_FLAT.get(g["target"], False):
+            # Ledged window: BO2 climb traversal. Flat (floor-level) windows get none: zombies walk in
+            # once the boards are down and BO2 connects the clip's paths (a 40-unit mantle there floats them).
+            add_entity({"classname": "node_negotiation_begin", "targetname": g["target"], "target": end_name,
+                        "animscript": "zm_mantle_over_40", "script_string": bid}, B, ang)
+            add_entity({"classname": "node_negotiation_end", "targetname": end_name}, B + 80 * d, ang)
         goal_pos.append((B, g["target"], bid))
     stats["windows"] = len(goals)
+
+    # Derberg: the Pack-a-Punch door's clip (the teleporter script deletes it on the third link).
+    if add_solid and C.MAP == "derberg":
+        for e in ents:
+            if e.get("targetname") == "pack_door_clip" and e.get("model", "").startswith("*"):
+                if add_solid({"classname": "script_brushmodel", "targetname": "pack_door_clip"}, int(e["model"][1:])):
+                    stats["pack door clip"] = 1
 
     # --- Traversal nodes (window climbs, jump-downs) -----------------------------------------------
     begins = [e for e in ents if e.get("classname") == "node_negotiation_begin"]
     ends = [e for e in ents if e.get("classname") == "node_negotiation_end"]
     kept = 0
     skip_ends = set()
+    if os.environ.get("PORT_NO_TRAVERSALS"):  # diagnostics: window climbs only
+        begins, ends = [b for b in begins if id(b) in used_begins], []
     for b in begins:
         if id(b) in used_begins:
             skip_ends.add(b.get("target"))
@@ -195,6 +242,18 @@ def build(ents, add_entity, add_volume):
     stats["traversals"] = kept
 
     # --- Zombie spawn spots per zone ------------------------------------------------------------
+    # Each window belongs to the zone whose walker spawners are nearest to it.
+    window_zone = {}
+    zone_spawner_pos = {}
+    for e in ents:
+        if e.get("classname", "") in ZOMBIE_SPAWNER_CLASSES and e.get("targetname") in zone_of_group \
+                and e.get("script_string") != "riser":
+            zone_spawner_pos.setdefault(zone_of_group[e["targetname"]], []).append(vec(e["origin"]))
+    for gp, _t, bid in goal_pos:
+        best = min(((min(np.linalg.norm(gp - q) for q in qs), z) for z, qs in zone_spawner_pos.items()),
+                   default=(None, None), key=lambda x: x[0] if x[0] is not None else 1e9)
+        if best[1] is not None:
+            window_zone[bid] = best[1]
     spots = dropped = theater_moved = 0
     special_spot = None
     has_dog_spots = any(e.get("classname") == "script_struct" and e.get("targetname", "").endswith("_dog") for e in ents)
@@ -216,10 +275,13 @@ def build(ents, add_entity, add_volume):
                 if tn == THEATER_GROUP:
                     keys["script_noteworthy"] = "riser_location"
             elif not riser and goal_pos:
-                # Walkers spawn behind a window and path to its barrier.
+                # Walkers spawn behind a window and path to its barrier. Derberg (6 Dec): every
+                # walker gets a window OF ITS OWN ZONE (no 400-unit cap), else BO2 sends it to the
+                # closest window anywhere, often one in a closed area, where it just stands.
                 p = vec(e["origin"])
-                d, tgt, bid = min(((np.linalg.norm(gp - p), t, i) for gp, t, i in goal_pos), key=lambda x: x[0])
-                if d < 400:
+                own = [g for g in goal_pos if window_zone.get(g[2]) == zone_of_group[tn]] or goal_pos
+                d, tgt, bid = min(((np.linalg.norm(gp - p), t, i) for gp, t, i in own), key=lambda x: x[0])
+                if d < 400 or C.MAP == "derberg":
                     keys["script_string"] = bid
         elif cls == "script_struct" and tn.endswith("_rise") and tn[:-5] in zone_of_group:
             zone = zone_of_group[tn[:-5]]
@@ -308,6 +370,21 @@ WALL_WEAPONS = {
     "mpl_zm": ("mp5k_zm", "t6_wpn_smg_mp5_world"),
     "ppsh_zm": ("ppsh_zm", "weapon_zombie_ppsh_smg"),  # Stairway to Hell's secret-room wall gun: the real BO1 PPSh
 }
+if C.MAP == "derberg":
+    # Real BO1 guns (tools/build_derberg_weapons.py): the wall buy keeps the BO1 weapon name and shows
+    # its BO1 world model (converted under its exact name by build_props.py).
+    def _bo1_world_model(w):
+        p = os.path.join(C.DUMP, "out/weapons", w)
+        if not os.path.exists(p):
+            return None
+        parts = open(p, encoding="latin1").read().split("\\")
+        f = dict(zip(parts[1::2], parts[2::2]))
+        return f.get("worldModel") or None
+    _costs = os.path.join(C.BUILD, "derberg_wall_costs.json")
+    _ported = json.load(open(_costs))["wall"] if os.path.exists(_costs) else {}
+    WALL_WEAPONS = {w: (w, _bo1_world_model(w)) for w in _ported if _bo1_world_model(w)}
+    WALL_WEAPONS["stg44_zm"] = ("mp44_zm", "t6_wpn_ar_stg44_world")  # BO1 has no STG-44: Origins' MP44
+    WALL_WEAPONS["ks23_zm"] = ("870mcs_zm", "t6_wpn_shotty_870mcs_world")  # KS-23 is BO1 campaign-only: BO2 Remington 870 MCS (owner 6 Dec)
 EXTRA_PERKS = [
     ("specialty_longersprint", "zombie_vending_marathon", (1491.0, 143.7, -16.0), 180),  # Stamin-Up, dining room (Speed Cola's wall)
     ("specialty_scavenger", "zombie_vending_tombstone", (-1279.0, 486.0, -8.0), 0),      # Tombstone, alleyway
@@ -317,7 +394,9 @@ if C.MAP != "kino":
 MAGICBOX_TEMPLATE = C.ex("magicbox_template.json")
 
 
-SCRIPT_TRIGGERS = {"sth": ("enable_gravity", "end_game") + tuple(f"bear{i}" for i in range(1, 9))}
+SCRIPT_TRIGGERS = {"sth": ("enable_gravity", "end_game") + tuple(f"bear{i}" for i in range(1, 9)),
+                   # Derberg: bridge zone trigger, the two turret buy triggers (BO1 auto-named).
+                   "derberg": ("trig_bridge_zone", "auto113984", "auto114031")}
 COIL_TIP_DROP = 36  # tesla coils hang upside down from their origin
 
 
@@ -358,9 +437,19 @@ def build_economy(ents, add_entity, add_trigger):
                 machine = near[0] if near else None
             if perk in PERK_MODELS and machine:
                 # BO1 and BO2 machine models share an orientation: Kino's angles carry over as-is.
-                add_entity({"classname": "script_struct", "targetname": "zm_perk_machine",
-                            "script_noteworthy": perk, "model": PERK_MODELS[perk]},
-                           vec(machine["origin"]), vec(machine.get("angles", "0 0 0")))
+                keys = {"classname": "script_struct", "targetname": "zm_perk_machine",
+                        "script_noteworthy": perk, "model": PERK_MODELS[perk]}
+                mo, ma = vec(machine["origin"]), vec(machine.get("angles", "0 0 0"))
+                if perk == "specialty_weapupgrade":
+                    # BO2 spawns Pack-a-Punch's "please wait" sign from the struct it targets
+                    # (getstruct(target) with no target is a script error). Offset as on zm_transit.
+                    keys["target"] = "pap_flag_struct"
+                    y = np.radians(ma[1])
+                    lx, ly, lz = 29.0, 13.5, 49.5
+                    fo = np.array([mo[0] + lx * np.cos(y) - ly * np.sin(y), mo[1] + lx * np.sin(y) + ly * np.cos(y), mo[2] + lz])
+                    add_entity({"classname": "script_struct", "targetname": "pap_flag_struct", "model": "zombie_sign_please_wait"},
+                               fo, np.array([0, ma[1] + 180, -180]))
+                add_entity(keys, mo, ma)
                 perks += 1
     # Extra BO2 perks from the zm_transit set, using the same angle convention as Kino's machines
     # (the wall sits at yaw + 90).
@@ -422,6 +511,36 @@ def build_economy(ents, add_entity, add_trigger):
     # script_models (already placed as scenery) and fx/sound structs. All run as electric zappers:
     # zm_transit has the electric effects but no fire ones.
     traps = 0
+    if C.MAP == "derberg":
+        # Derberg's bridge zapper (BO1 _berg_elec_trap) as a stock BO2 electric trap: kill volume
+        # "bridge_trap" -> zombie_trap, pull switch, fx structs; handle + light join the group in
+        # build_props (TRAP_GROUP). Usable once the bridge is down, as in BO1.
+        grp = "bridge_trap_grp"
+        for t in ents:
+            tn = t.get("targetname", "")
+            if tn == "bridge_trap" and t.get("classname") == "trigger_multiple" and t.get("model", "").startswith("*"):
+                add_trigger({"classname": "trigger_multiple", "targetname": "zombie_trap", "target": grp,
+                             "script_noteworthy": "electric", "script_flag_wait": "bridge_down",
+                             "zombie_cost": "1000", "spawnflags": t.get("spawnflags", "1")}, t)
+                traps += 1
+            elif tn == "bridge_electric_trap" and t.get("model", "").startswith("*"):
+                add_trigger({"classname": "trigger_use", "targetname": grp}, t)
+            elif tn == "bridge_trap" and t.get("classname") == "script_struct":
+                add_entity({"classname": "script_struct", "targetname": grp}, vec(t["origin"]), vec(t.get("angles", "0 0 0")))
+        # Turrets (BO1 misc_turret, spawned by the level script with spawnturret) and their buy triggers.
+        for t in ents:
+            if t.get("classname") == "misc_turret" and t.get("targetname") == "bergturret":
+                add_entity({"classname": "script_struct", "targetname": "bergturret", "target": t.get("target", "")},
+                           vec(t["origin"]), vec(t.get("angles", "0 0 0")))
+        # Script-only points: box location lights (map board), dog-round sky fx, bridge sound.
+        for t in ents:
+            tn = t.get("targetname", "")
+            if tn in ("magic_box_loc_light", "dogroundfxstruct", "bridge_audio"):
+                keys = {"classname": "script_struct", "targetname": tn}
+                if "script_noteworthy" in t:
+                    keys["script_noteworthy"] = t["script_noteworthy"]
+                add_entity(keys, vec(t["origin"]), vec(t.get("angles", "0 0 0")))
+        stats["turrets"] = sum(1 for t in ents if t.get("classname") == "misc_turret")
     for t in ents:
         if t.get("targetname") != "zombie_trap":
             continue
@@ -449,7 +568,16 @@ def build_economy(ents, add_entity, add_trigger):
     # Teleporter: stage mainframe ("core") trigger, foyer pad trigger, and destination origins.
     tele = 0
     for t in ents:
-        if t.get("targetname") == "trigger_teleport_pad_0":
+        tn = t.get("targetname", "")
+        if C.MAP == "derberg" and t.get("classname") == "trigger_use" and (tn.startswith("trigger_teleport_pad_") or tn == "trigger_teleport_core"):
+            # Der Riese-style: three pad triggers + the mainframe ("core") trigger, linked by the level script.
+            keys = {"classname": "trigger_use", "targetname": tn}
+            for k in ("target", "script_noteworthy"):
+                if k in t:
+                    keys[k] = t[k]
+            add_trigger(keys, t)
+            tele += 1
+        elif tn == "trigger_teleport_pad_0":
             add_trigger({"classname": "trigger_use", "targetname": "trigger_teleport_pad_0", "target": t["target"]}, t)
             pad = next((p for p in by_target.get(t["target"], []) if p.get("classname") == "trigger_use"), None)
             if pad:
@@ -457,7 +585,8 @@ def build_economy(ents, add_entity, add_trigger):
             tele += 1
     for e in ents:
         tn = e.get("targetname", "")
-        if e.get("classname") == "script_origin" and tn.startswith(("projroom_teleport_player", "theater_teleport_player", "ee_teleport_player")):
+        if e.get("classname") == "script_origin" and tn.startswith(("projroom_teleport_player", "theater_teleport_player", "ee_teleport_player",
+                                                                      "origin_teleport_player_", "teleport_room_")):
             add_entity({"classname": "script_origin", "targetname": tn}, vec(e["origin"]), vec(e.get("angles", "0 0 0")))
             tele += 1
     stats["teleporter ents"] = tele

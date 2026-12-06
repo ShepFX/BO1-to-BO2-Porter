@@ -11,7 +11,7 @@ import mapcfg as C
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRATCH = os.path.join(ROOT, "scratch-ai")
-RAW = os.path.join(C.BUILD, "zone_raw/zm_transit")
+RAW = os.path.join(C.BUILD, f"zone_raw/{C.T6}")
 BANK = "zmb_kino_ai.all"
 # Streamed survival music we have no audio for: use Kino's own BO1 tracks (decoded in scratch-music).
 FALLBACK = {

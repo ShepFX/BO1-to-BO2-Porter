@@ -27,6 +27,13 @@ EXACT_NAMES = {"zombie_zapper_cagelight", "zombie_zapper_cagelight_green", "zomb
 if C.MAP == "sth":
     # Deadshot / PhD machines: no BO2 zone has TranZit-style ones, BO2's perk scripts ask for these names.
     EXACT_NAMES = {"zombie_vending_ads", "zombie_vending_ads_on", "zombie_vending_nuke", "zombie_vending_nuke_on"}
+if C.MAP == "derberg":
+    # Power-on / generator swaps done by the Derberg level script (BO1 setmodel names).
+    EXACT_NAMES |= {"zombie_generator_on", "lights_indlight_on", "lights_tinhatlamp_on", "zombie_pickup_minigun"}
+# Derberg's bridge trap parts join BO2's _zm_traps group (handle had only a script_linkname in BO1).
+TRAP_GROUP = {"derberg": {"targetname": {"zapper_light_bridge": "bridge_trap_grp"},
+                          "script_linkname": {"31": "bridge_trap_grp"}}}.get(C.MAP, {})
+if C.MAP in ("sth", "derberg"):
     # Ported BO1 weapons' view/world models (listed by tools/build_sth_weapons.py; skinned view models
     # are animated by BO1's own xanims).
     _wm = os.path.join(C.BUILD, "bo1_weapon_models.json")
@@ -129,7 +136,10 @@ def scenery_script_models():
     for block in re.findall(r"\{([^{}]*)\}", txt):
         e = dict(re.findall(r'"([^"]*)" "([^"]*)"', block))
         if e.get("classname") == "script_model" and not GAMEPLAY_SCRIPT_MODELS.match(e.get("model", "")):
-            out.append({"model": e["model"], "targetname": e.get("targetname", ""),
+            tn = e.get("targetname", "")
+            for key, remap in TRAP_GROUP.items():
+                tn = remap.get(e.get(key, ""), tn)
+            out.append({"model": e["model"], "targetname": tn,
                         "script_noteworthy": e.get("script_noteworthy", ""),
                         "origin": [float(x) for x in e["origin"].split()],
                         "angles": [float(x) for x in e.get("angles", "0 0 0").split()],

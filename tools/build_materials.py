@@ -19,7 +19,7 @@ MTL = C.HUSKY + ".mtl"
 KINO_MATS = os.path.join(C.DUMP, "out/materials")
 KINO_IMGS = os.path.join(C.DUMP, "out/images")
 T6_MATS = os.path.join(ROOT, "transit-dump/out/materials/wpc")
-RAW = os.path.join(C.BUILD, "zone_raw/zm_transit")
+RAW = os.path.join(C.BUILD, f"zone_raw/{C.T6}")
 IDENTITY_NORMAL = "$identitynormalmap"
 WHITE = "*k_white"
 BLACK = "*k_black"
@@ -91,6 +91,9 @@ def override_barrier_boards():
 # BO1 surface materials that can't be rebuilt from their own textures.
 SUBSTITUTES = {
     "blockout_test_wood": "wpc/wood_floor_planks_rustic01",  # its colour map isn't shipped in any BO1 archive
+    # Derberg: BO1 water draws with its water shader over a placeholder blue grid (k_case64blue) -> Origins water
+    "zombie_water_dynamic": "wpc/zm_tm_water_slow",
+    "water_puddle": "wpc/zm_tm_water_slow",
 }
 WATER_RGB = (22, 44, 48)  # BO1 cod7water is shader-only (no colour map): dark still water
 
@@ -105,7 +108,8 @@ def solid_dds(path, rgb):
 
 
 def substitute_materials(templates, mat_map, surface_map):
-    for idx, key, name, bo1_tech, src in surface_material_sources():
+    top_map = {}
+    for idx, key, name, bo1_tech, src, top in surface_material_sources():
         if name in SUBSTITUTES:
             mat_map[name] = surface_map[idx] = SUBSTITUTES[name]
         elif bo1_tech.endswith("cod7water"):
@@ -140,6 +144,13 @@ def kino_material(name):
 def t6_technique(tech, opaque=False):
     if tech in T6_UNLIT:
         return T6_UNLIT[tech]
+    t = tech or ""
+    if "chainlink" in t:
+        return T6_LIT[("t", True, False)]   # see-through wire fence: alpha-tested
+    if "water" in t:
+        return T6_LIT[("b", True, False)]   # puddles / streams: blended over the ground
+    if re.fullmatch(r"(?:wc|mc)_l_r0c0", t):
+        return T6_LIT[("r", False, False)]
     m = re.match(r"(?:wc|mc)_l_sm_([rbt])0(c0)?(n0)?(s0)?", tech or "")
     if not m or not m.group(2):
         return None
@@ -213,12 +224,14 @@ def surface_material_sources():
         else:
             base = name.split("/")[-1]
             key = base
-        src = {}
+        src, top = {}, {}
         for t in mt["textures"]:
             sem = SEMANTIC_NAMES.get(t["semantic"])
-            if sem and not t["end"].isdigit() and sem not in src:  # base layer only
+            if sem and not t["end"].isdigit() and sem not in src:  # base layer
                 src[sem] = t["image"]
-        yield idx, key, base, tech, src
+            elif sem and t["end"] == "1" and sem not in top:      # second layer (snow, dirt...)
+                top[sem] = t["image"]
+        yield idx, key, base, tech, src, (top if "(" in name else {})
 
 
 def main():
@@ -228,7 +241,8 @@ def main():
     os.makedirs(os.path.join(RAW, "materials/kino"), exist_ok=True)
     os.makedirs(os.path.join(RAW, "images"), exist_ok=True)
 
-    for idx, key, name, bo1_tech, src in surface_material_sources():
+    top_map = {}
+    for idx, key, name, bo1_tech, src, top in surface_material_sources():
         if any(sk in name for sk in SKIP_BASE):
             skipped["tool/sky/shadow"].append(name)
             continue
@@ -239,6 +253,8 @@ def main():
         if not tech or tech not in templates:
             skipped[f"technique {bo1_tech}"].append(name)
             continue
+        if "colorMap" not in src and "water" in (bo1_tech or ""):
+            src = dict(src, colorMap="case64blue")
         if "colorMap" not in src:
             skipped["no color map"].append(name)
             continue
@@ -270,6 +286,30 @@ def main():
         json.dump(out, open(os.path.join(RAW, "materials", t6_name + ".json"), "w"), indent=2)
         mat_map[name if key == name else key] = t6_name
         surface_map[idx] = t6_name
+        if C.MAP == "derberg" and "colorMap" in top:
+            # BO1 layered world material: BO2 has no two-layer world technique, so the top layer is a
+            # second, vertex-alpha-blended copy of the surface (build_kino.py, blend from BO1's vertex colour).
+            tt = T6_LIT[("b", "normalMap" in top, "specularMap" in top and not is_packed_spec(top.get("specularMap", "")))]
+            if tt in templates:
+                o2 = straight_alpha(json.loads(json.dumps(templates[tt])))
+                for t in o2["textures"]:
+                    sem = t["semantic"]
+                    if sem == "specularMap" and is_packed_spec(top.get(sem, "")):
+                        t["image"] = BLACK
+                    elif sem in top:
+                        t["image"] = top[sem]
+                    elif sem == "normalMap":
+                        t["image"] = IDENTITY_NORMAL
+                    else:
+                        t["image"] = top["colorMap"]
+                    if t["image"] != IDENTITY_NORMAL and not t["image"].startswith("*"):
+                        images.add(t["image"])
+                        if sem == "normalMap":
+                            normal_images.add(t["image"])
+                top_name = f"kino/{key[:52]}_top"
+                json.dump(o2, open(os.path.join(RAW, "materials", top_name + ".json"), "w"), indent=2)
+                top_map[idx] = top_name
+                mat_map[f"TOP_{key}"] = top_name  # same image embedding / missing-image fixes as base materials
 
     # Embed the images in the fastfile: OAT only embeds pixel data for image names starting
     # with '*' (loaded from images/_name.dds); other names would stream from an .ipak.
@@ -349,6 +389,9 @@ def main():
     surface_map = {k: v for k, v in surface_map.items() if v in valid}
     json.dump(mat_map, open(C.ex("material_map.json"), "w"), indent=1)
     json.dump(surface_map, open(C.ex("surface_material_map.json"), "w"), indent=1)
+    top_map = {k: v for k, v in top_map.items() if v in valid}
+    json.dump(top_map, open(C.ex("surface_material_map_top.json"), "w"), indent=1)
+    print(f"layered top materials: {len(top_map)}")
     print(f"materials: {len(mat_map)} for {len(surface_map)} BO1 surface materials; images needed {len(images)}, converted {converted}, missing {len(missing)}")
     for why, lst in skipped.items():
         print(f"  skipped ({why}): {len(lst)} e.g. {lst[:4]}")

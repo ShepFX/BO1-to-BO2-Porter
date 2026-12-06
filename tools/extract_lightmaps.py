@@ -11,7 +11,8 @@ import numpy as np
 import mapcfg as C
 
 FF = {"kino": os.path.join(C.BO1_DIR, "zone/Common/zombie_theater.ff"),
-      "sth": os.path.expandvars(r"%LOCALAPPDATA%/Plutonium/storage/t5/mods/Stairway_to_hell_bo1/zombie_sth.ff")}
+      "sth": os.path.expandvars(r"%LOCALAPPDATA%/Plutonium/storage/t5/mods/Stairway_to_hell_bo1/zombie_sth.ff"),
+      "derberg": os.path.expandvars(r"%LOCALAPPDATA%/Plutonium/storage/t5/mods/Derberg/zombie_derberg.ff")}
 
 
 def main():

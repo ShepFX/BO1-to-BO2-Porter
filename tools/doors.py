@@ -15,6 +15,10 @@ TRIGGER_NAMES = ("zombie_door", "zombie_debris")
 EXTRA_PARTS = {
     "kino": ("theater_curtains_clip", "teleporter_link_cable_off", "teleporter_link_cable_on"),
     "sth": ("auto666", "auto555"),  # teddy-bottle easter egg: secret wall (moves up) + its clip
+    # Derberg: drawbridge (raised at start, lowered on power) + its clip, Mule Kick elevator floor,
+    # the swinging window shutter.
+    "derberg": ("berg_bridge_top", "berg_bridge_left", "berg_bridge_right", "bridge_clip", "elevator_chunk",
+                "shutter_right"),
 }.get(C.MAP, ())
 PART_KEYS = ("targetname", "script_angles", "script_vector", "script_noteworthy", "script_string",
              "script_transition_time", "spawnflags")

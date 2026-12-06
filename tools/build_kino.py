@@ -17,9 +17,11 @@ ROOT = os.path.join(os.path.dirname(__file__), "..")
 OBJ = C.HUSKY + ".obj"
 CLIP = C.ex("kino_clipmap.json")
 ENTS = C.ENTS
-OUT = os.path.join(C.BUILD, "zone_raw/zm_transit/bsp")
+OUT = os.path.join(C.BUILD, f"zone_raw/{C.T6}/bsp")
 
-MAX_TERRAIN_TRIS = 65535
+# Collision terrain cap. The real linker limit is 0xFFFF AABB-tree entries (about two tris each), so
+# this can go higher than 65535; PORT_MAX_TERRAIN overrides it for testing.
+MAX_TERRAIN_TRIS = int(os.environ.get("PORT_MAX_TERRAIN", 65535))
 SPAWN_GROUP, SPAWNER_GROUP, ZONE = "initial_spawn_points", "zone_start_spawners", "zone_start"
 
 # Stage 1 placeholders: Kino material keyword -> stock BO2 world material in zm_transit.
@@ -38,7 +40,7 @@ DEFAULT_PLACEHOLDER = "wpc/plaster_wall_wallpaper07_base"
 SKIP_GFX = ("caulk", "shadow", "sky", "extracam", "hdrportal")
 GLOW_CARDS = {"incandescent_white"}
 MATERIAL_MAP = C.ex("material_map.json")
-MATERIALS_DIR = os.path.join(C.BUILD, "zone_raw/zm_transit/materials")
+MATERIALS_DIR = os.path.join(C.BUILD, f"zone_raw/{C.T6}/materials")
 PROPS = C.ex("props.json")
 MOON_COLOR = (0.55, 0.62, 0.78)
 MOON_INTENSITY = 0.6
@@ -183,6 +185,8 @@ def build_gfx(ents):
     # Group faces by the material BO1 really draws each surface with (Husky's OBJ groups are
     # named after decals for BO1's layered materials). Face -> surface via vertex ranges.
     groups = {}
+    top_groups = {}
+    top_alpha = None
     skipped = 0
     if os.path.exists(SURFACE_MATERIALS) and os.path.exists(SURFACE_MAP):
         bm = json.load(open(BRUSHMODELS))
@@ -199,6 +203,30 @@ def build_gfx(ents):
                 groups[t6] = F_all[sel]
             else:
                 skipped += int(sel.sum())
+        # Second layer of BO1 layered surfaces (build_materials.py *_top): same faces, alpha-blended
+        # by BO1's per-vertex blend weight (green byte of the GfxWorldVertex colour, 255 = base only).
+        top_path = C.ex("surface_material_map_top.json")
+        vbin = C.ex("kino_gfx_vertices.bin")
+        if os.path.exists(top_path) and os.path.exists(vbin):
+            tmap = json.load(open(top_path))
+            vert_top = np.full(len(V), "", dtype=object)
+            for si, surf in enumerate(bm["surfaces"]):
+                tn = tmap.get(str(surf_mat[si]))
+                if tn:
+                    vert_top[surf["vertexIndex"]:surf["vertexIndex"] + surf["vertexCount"]] = tn
+            raw = np.fromfile(vbin, np.uint8)
+            vc = raw[:len(raw) // 44 * 44].reshape(-1, 44)[:, 17].astype(np.float32) / 255.0
+            invert = os.environ.get("PORT_TOP_INVERT") == "1"
+            top_alpha = np.ones(len(V), np.float32)
+            top_alpha[:len(vc)] = vc if invert else 1.0 - vc
+            top_of_face = vert_top[F_all[:, 0]]
+            for tn in set(top_of_face):
+                if not tn:
+                    continue
+                Ft = F_all[top_of_face == tn]
+                Ft = Ft[top_alpha[Ft].max(axis=1) > 0.02]   # fully base-only faces need no top layer
+                if len(Ft):
+                    top_groups[tn] = Ft
     else:
         for mat, faces in G.items():
             if any(s in mat.lower() for s in SKIP_GFX) or mat not in mat_map:
@@ -207,7 +235,13 @@ def build_gfx(ents):
             groups[mat_map[mat]] = np.array(faces, np.int64)
     w = GlbWriter()
     children, tri_total, placeholders = [], 0, 0
-    for t6, F in sorted(groups.items()):
+    passes = [(t6, F, COL) for t6, F in sorted(groups.items())]
+    if top_groups:
+        COL_TOP = COL.copy()
+        COL_TOP[:, 3] = top_alpha
+        passes += [(t6, F, COL_TOP) for t6, F in sorted(top_groups.items())]
+        print(f"layered top passes: {len(top_groups)} materials, {sum(len(F) for F in top_groups.values())} tris")
+    for t6, F, COLP in passes:
         mat = t6.split("/")[-1]
         stype = surface_type(t6)
         mi = w.material(t6, mat, {"name": t6})
@@ -229,7 +263,7 @@ def build_gfx(ents):
                     break
                 end = start + (end - start) // 2
             local = inv.reshape(-1, 3)
-            m = w.mesh(V[uniq], N[uniq], local, mi, T[uniq], COL[uniq])
+            m = w.mesh(V[uniq], N[uniq], local, mi, T[uniq], COLP[uniq])
             children.append(w.node(f"{mat}_{start}", {"type": stype}, mesh=m))
             tri_total += end - start
             start = end
@@ -305,10 +339,11 @@ def build_gfx(ents):
     print(f"gfx: {tri_total} tris in {len(children) - 1} meshes, {len(w.materials)} materials "
           f"({placeholders} placeholder), skipped {skipped} tris, {len(prop_nodes)} props")
     # The zone must list the new materials and xmodels so the linker loads them from zone_raw.
-    zone = os.path.join(C.BUILD, "zone_source/zm_transit.zone")
+    zone = os.path.join(C.BUILD, f"zone_source/{C.T6}.zone")
+    prop_lines = {f"xmodel,{m}" for m in props["models"].values()}
     lines = [l for l in open(zone).read().splitlines()
-             if not l.startswith("material,kino/") and not l.startswith("xmodel,kino_")]
-    lines += [f"material,{m}" for m in sorted(set(mat_map.values()) | set(mat_map_extra))]
+             if not l.startswith("material,kino/") and not l.startswith("xmodel,kino_") and l not in prop_lines]
+    lines += [f"material,{m}" for m in sorted(set(mat_map.values()) | set(mat_map_extra) | set(top_groups))]
     lines += [f"xmodel,{m}" for m in sorted(set(props["models"].values()))]
     open(zone, "w").write("\n".join(lines) + "\n")
 
@@ -374,8 +409,16 @@ def build_col(ents):
     a, b_, c = P3[:, 0], P3[:, 1], P3[:, 2]
     area = 0.5 * np.linalg.norm(np.cross(b_ - a, c - a), axis=1)
     area[~usable] = -1
-    keep = np.argsort(-area)[:MAX_TERRAIN_TRIS]
-    keep = keep[area[keep] > 1e-4]
+    # Walkable triangles (facing up) always win over wall detail when trimming: a missing floor
+    # triangle drops players through the map, a missing sliver of wall trim is never noticed.
+    nz = np.cross(b_ - a, c - a)[:, 2] / np.maximum(2 * area, 1e-9)
+    score = np.where(area > 1e-4, area + np.where(np.abs(nz) > 0.3, 1e9, 0.0), -1)
+    score[~usable] = -1
+    keep = np.argsort(-score)[:MAX_TERRAIN_TRIS]
+    keep = keep[score[keep] > 0]
+    dropped_walk = int(((score > 1e9 - 1) & ~np.isin(np.arange(len(score)), keep)).sum())
+    if dropped_walk:
+        print(f"WARNING: {dropped_walk} walkable terrain tris dropped by the cap")
     terrain_nodes = []
     mats = clip["materials"]
     for mat_idx in np.unique(tmat[keep]):
@@ -422,6 +465,19 @@ def build_col(ents):
     roots.append(w.node("ScriptModels", children=sm_nodes))
 
     pn = [e for e in ents if e.get("classname") == "node_pathnode"]
+    thin = float(os.environ.get("PORT_NODE_THIN", 0))
+    if thin:
+        # Drop path nodes closer than `thin` units (3D) to one already kept: dense BO1 node grids
+        # can exceed what BO2 builds at load.
+        kept = []
+        for e in pn:
+            o = np.array(vec(e["origin"]))
+            if all(np.linalg.norm(o - k) >= thin for k in kept[-400:]) and all(np.linalg.norm(o - k) >= thin for k in kept):
+                kept.append(o)
+                e["_keep"] = True
+        before = len(pn)
+        pn = [e for e in pn if e.pop("_keep", False)]
+        print(f"pathnodes thinned {before} -> {len(pn)} (min spacing {thin})")
     # Per-node height fixes (keyed by BO1 origin): e.g. Kino's VIP room nodes float 47-60 above the floor.
     zfix = json.load(open(C.ex("node_z_overrides.json")))["z"] if os.path.exists(C.ex("node_z_overrides.json")) else {}
 
@@ -480,11 +536,16 @@ def build_col(ents):
     door_mat = {}
     dnodes = []
 
-    def local_brush_nodes(sub, prefix):
+    def local_brush_nodes(sub, prefix, solid=False):
         kids = []
         for b in clip["brushes"]:
             if b["submodel"] == sub and len(b["hull"]) >= 4:
-                key = (b["contents"], b["surfaceFlags"])
+                contents = b["contents"]
+                if solid and not contents & 0x10001:
+                    # Derberg's door brushes are only clipshot+clipmissile (0x2080): players walked
+                    # through closed doors. Door parts must block players and zombies (6 Dec).
+                    contents |= 0x1
+                key = (contents, b["surfaceFlags"])
                 if key not in door_mat:
                     door_mat[key] = col_material(w, *key)
                 H = to_gltf((np.array(b["hull"]) + doors.SHIFT.get(sub, 0)).astype(np.float32))
@@ -495,7 +556,7 @@ def build_col(ents):
     for sub, e in sorted(door_parts.items()):
         extras = {"classname": "script_brushmodel", "model": "*"}
         extras.update({k: e[k] for k in doors.PART_KEYS if k in e})
-        kids = local_brush_nodes(sub, f"doorcol_{sub}")
+        kids = local_brush_nodes(sub, f"doorcol_{sub}", solid=True)
         if sub in gfx_linked:
             extras["GfxAndColLinkNumber"] = doors.link_number(sub)
         elif not kids:
@@ -521,6 +582,8 @@ def build_col(ents):
     gp_nodes = []
 
     def add_entity(keys, origin, angles):
+        if os.environ.get("PORT_NO_NEGOTIATION") and keys.get("classname", "").startswith("node_negotiation"):
+            return  # diagnostics only
         gp_nodes.append(w.node(f"gp_{len(gp_nodes)}", dict(keys), matrix=prop_matrix(origin, angles, 1.0)))
 
     def add_volume(keys, sub):
@@ -536,7 +599,24 @@ def build_col(ents):
         if kids:
             gp_nodes.append(w.node(f"gp_{len(gp_nodes)}", dict(keys, model="*"), children=kids))
 
-    stats = gameplay.build(ents, add_entity, add_volume)
+    def add_solid(keys, sub):
+        """Brush entity with the BO1 brushes' own collision flags (window clips: they block zombies
+        and players while the boards are up; BO2's _zm_blockers disconnects/connects their paths)."""
+        kids = []
+        for b in clip["brushes"]:
+            if b["submodel"] == sub and len(b["hull"]) >= 4:
+                e = by_model.get(f"*{sub}", {})
+                R = angles_matrix(vec(e.get("angles", "0 0 0")))
+                o = np.array(vec(e.get("origin", "0 0 0")))
+                H = to_gltf((np.array(b["hull"]) @ R.T + o).astype(np.float32))
+                mi = col_material(w, b["contents"], b["surfaceFlags"])
+                m = w.mesh(H, np.tile([0, 1, 0], (len(H), 1)), [(0, i, i + 1) for i in range(1, len(H) - 1)], mi)
+                kids.append(w.node(f"solid_{sub}_{b['index']}", {"model": "brush"}, mesh=m))
+        if kids:
+            gp_nodes.append(w.node(f"gp_{len(gp_nodes)}", dict(keys, model="*"), children=kids))
+        return bool(kids)
+
+    stats = gameplay.build(ents, add_entity, add_volume, add_solid)
 
     def add_trigger(keys, bo1_trigger):
         sub = int(bo1_trigger["model"][1:])
