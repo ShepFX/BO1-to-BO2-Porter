@@ -16,6 +16,27 @@ def _rgb565(r, g, b):
     return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
 
 
+# BO1's probe at full strength over-reflects in BO2: BO1's packed specular maps turned painted pipes gold and
+# lit metal and wet floors too brightly (6 Dec, owner: "tone down slightly").
+PROBE_SCALE = 0.4
+
+
+def _scale_dxt1(data, k):
+    """Scale every DXT1 block's endpoint colours (keeps 4-colour mode; a block that would flip becomes solid)."""
+    out = bytearray(data)
+    for off in range(128, len(out) - 7, 8):
+        c0, c1 = struct.unpack_from("<HH", out, off)
+        def sc(c):
+            r, g, b = (c >> 11) & 31, (c >> 5) & 63, c & 31
+            return (int(r * k + 0.5) << 11) | (int(g * k + 0.5) << 5) | int(b * k + 0.5)
+        n0, n1 = sc(c0), sc(c1)
+        if c0 > c1 and n0 <= n1:
+            struct.pack_into("<HHI", out, off, n0, n0, 0)
+        else:
+            struct.pack_into("<HH", out, off, n0, n1)
+    return bytes(out)
+
+
 def bo1_probe(dump):
     """The BO1 map's own baked probe cube (Husky/OAT dump: images/_reflection_probe1.dds; probe 0 is a stub)."""
     best = None
@@ -34,9 +55,12 @@ def write(path, rgb=GREY, dump=None):
     src = bo1_probe(dump) if dump else None
     if src:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(src, "rb") as f, open(path, "wb") as o:
-            o.write(f.read())
-        print(f"reflection probe: BO1 {os.path.basename(src)}")
+        data = open(src, "rb").read()
+        if data[84:88] == b"DXT1" and PROBE_SCALE != 1.0:
+            data = _scale_dxt1(data, PROBE_SCALE)
+        with open(path, "wb") as o:
+            o.write(data)
+        print(f"reflection probe: BO1 {os.path.basename(src)} x{PROBE_SCALE}")
         return
     size, mips = 4, 3
     header = bytearray(128)

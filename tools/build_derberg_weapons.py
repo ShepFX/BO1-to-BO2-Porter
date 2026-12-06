@@ -222,6 +222,33 @@ def set_block_exact(path, mark, lines):
     open(path, "w", encoding="latin1").write(src)
 
 
+# Stock BO2 guns that keep their BO2 model/anims but take the BO1 gun's sounds: the BO2 M1911's own aliases
+# resolve in the Origins bank we load, where the starting pistol is the Mauser C96 (6 Dec: M1911 fired
+# with the Mauser sound). Templates: zm_transit's weapon files.
+SOUND_ONLY = ["m1911_zm", "m1911_upgraded_zm", "m1911lh_upgraded_zm"]
+SOUND_ONLY_TEMPLATES = os.path.join(C.ROOT, "transit-dump", "out", "weapons")
+
+
+def sound_only(name, aliases):
+    import bo1_weapon_sounds as ws
+    src = os.path.join(SOUND_ONLY_TEMPLATES, name)
+    if not os.path.exists(src) or not os.path.exists(os.path.join(W.BO1_WEAPONS, name)):
+        return False
+    header, tmpl = W.load(src)
+    bo1 = dict(W.load(os.path.join(W.BO1_WEAPONS, name))[1])
+    out, n = [], 0
+    for k, v in tmpl:
+        low = k.lower()
+        if "sound" in low and "notetrack" not in low and bo1.get(k) and ws.PREFIX + bo1[k] in aliases:
+            v, n = ws.PREFIX + bo1[k], n + 1
+        out.append((k, v))
+    os.makedirs(os.path.join(RAW, "weapons"), exist_ok=True)
+    with open(os.path.join(RAW, "weapons", name), "w", encoding="latin1", newline="") as f:
+        f.write(header + "".join(f"\\{k}\\{v}" for k, v in out))
+    print(f"{name}: BO2 gun, {n} BO1 sounds")
+    return True
+
+
 def main():
     W.BO1_WEAPONS = os.path.join(C.DUMP, "out/weapons")
     W.BO1_XANIM = os.path.join(C.DUMP, "out/xanim")
@@ -248,6 +275,8 @@ def main():
         ported.add(name)
         lines.append(f"weapon,{name}")
         print(f"{name}: from {template}, {len(anims)} animations")
+    for name in SOUND_ONLY:
+        sound_only(name, aliases)
     json.dump(sorted(models), open(W.MODELS_JSON, "w"), indent=1)
     write_strings(ported)
     lines += ["weapon,mp44_zm", "weapon,mp44_upgraded_zm", "xmodel,t6_wpn_ar_stg44_world"]

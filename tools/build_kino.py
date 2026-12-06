@@ -5,6 +5,7 @@ Inputs (paths relative to the t6-custom-map folder):
   kino-extract/kino_clipmap.json                                          collision (read_t5_clipmap.py)
   kino-dump/out/maps/zombie_theater.d3dbsp.ents                           entities (OAT Unlinker)
 """
+import collections
 import json, os, re, sys
 import mapcfg as C
 import numpy as np
@@ -366,23 +367,80 @@ def build_gfx(ents):
     open(zone, "w").write("\n".join(lines) + "\n")
 
 
-def prop_coll_hulls(js):
-    """Hull points (model space) of a BO1 xmodel's solid collSurfs, one array per convex piece. Each
-    XModelCollTri_s is plane + svec/tvec: s = svec.p - svec.w, t likewise; corners (s,t) = (0,0),(1,0),(0,1)."""
+def convex_clusters(T, tol=8.0):
+    """Greedy convex decomposition of a triangle soup (n,3,3; wound to face out): grow clusters of nearby
+    triangles while every point stays within tol of the cluster's face planes. Radius and tolerance scale
+    with the piece (cliff faces are 400-600 units). Returns point arrays; a flat cluster is pushed 2 units
+    back behind its face so the brush has volume."""
+    flat = T.reshape(-1, 3)
+    diag = float(np.linalg.norm(flat.max(0) - flat.min(0)))
+    radius, tol = max(96.0, 0.3 * diag), max(tol, 0.03 * diag)
+    N = np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0])
+    N /= np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-9)
+    Dd = (N * T[:, 0]).sum(1)
+    Cn = T.mean(1)
+    used = np.zeros(len(T), bool)
     out = []
+    for seed in range(len(T)):
+        if used[seed]:
+            continue
+        members, pts = [seed], T[seed].copy()
+        used[seed] = True
+        dist = np.linalg.norm(Cn - Cn[seed], axis=1)
+        for j in np.argsort(dist):
+            if dist[j] > radius:
+                break
+            if used[j]:
+                continue
+            cand = np.vstack([pts, T[j]])
+            idx = members + [j]
+            if (cand @ N[idx].T - Dd[idx]).max() <= tol:
+                members.append(j)
+                used[j] = True
+                pts = cand
+        c = pts - pts.mean(0)
+        if np.linalg.svd(c, compute_uv=False)[-1] < 0.5:  # flat: give it thickness behind the face
+            nrm = N[members].mean(0)
+            nrm /= max(np.linalg.norm(nrm), 1e-9)
+            pts = np.vstack([pts, pts - 2.0 * nrm])
+        out.append(np.unique(np.round(pts, 3), axis=0))
+    return out
+
+
+def prop_coll_pieces(js, max_depth=8.0):
+    """A BO1 xmodel's solid collSurfs -> brush point sets, model space. Each XModelCollTri_s is plane +
+    svec/tvec: s = svec.p - svec.w, t likewise; corners (s,t) = (0,0),(1,0),(0,1). BO1 collides with these
+    triangles and many pieces are open or concave (a roller door's shutter over an open gap, a teleporter
+    pad's dish): one hull would fill them (6 Dec). Nearly convex pieces (faces stuck out past by <= max_depth)
+    become one brush; the rest are split by convex_clusters. (Terrain triangles can't be used: the clipmap's
+    terrain vertex indices are 16-bit and BO1's own terrain already uses ~62.5k vertices.)"""
+    hulls = []
     for surf in js["surfs"]:
         if not surf["contents"] & 1:
             continue
-        pts = []
-        for t in surf["tris"]:
-            A = np.array([t[0:3], t[4:7], t[8:11]], float)
+        T = np.array(surf["tris"], float)
+        tris = []
+        for t in T:
+            A = np.array([t[0:3], t[4:7], t[8:11]])
             try:
-                pts += [np.linalg.solve(A, [t[3], st[0] + t[7], st[1] + t[11]]) for st in ((0, 0), (1, 0), (0, 1))]
+                tri = np.array([np.linalg.solve(A, [t[3], s0 + t[7], s1 + t[11]]) for s0, s1 in ((0, 0), (1, 0), (0, 1))])
             except np.linalg.LinAlgError:
                 continue
-        if len(pts) >= 4:
-            out.append(np.unique(np.round(np.array(pts), 3), axis=0))
-    return out
+            if np.cross(tri[1] - tri[0], tri[2] - tri[0]) @ A[0] < 0:
+                tri = tri[::-1]
+            tris.append(tri)
+        if not tris:
+            continue
+        P = np.array(tris)
+        flat = P.reshape(-1, 3)
+        d = flat @ T[:, 0:3].T - T[:, 3]
+        depth = min(np.median(d.max(axis=0)), np.median(-d.min(axis=0)))
+        thin = (flat.max(0) - flat.min(0)).min() < 1
+        if (thin or depth > max_depth) and len(P) <= 3000:
+            hulls += convex_clusters(P)
+        elif len(flat) >= 4:
+            hulls.append(np.unique(np.round(flat, 3), axis=0))
+    return hulls
 
 
 def prop_matrix(origin, angles, scale):
@@ -483,23 +541,31 @@ def build_col(ents):
     # Static props' own solid collision: BO1 xmodel collSurfs (OAT fork dumps them to out/xmodelcoll/),
     # placed like the props. Without it players walk through doors, crates, tanks... (6 Dec).
     coll_dir = os.path.join(C.DUMP, "out", "xmodelcoll")
-    if os.path.isdir(coll_dir) and os.path.exists(PROPS):
-        # Each collSurf is a convex piece: one brush (hull points) per piece per placement.
-        cache, prop_brushes = {}, []
+    sm_path = os.path.join(C.DUMP, "out", "clipmap", "staticmodels.json")
+    if os.path.isdir(coll_dir) and os.path.exists(PROPS) and os.path.exists(sm_path):
+        # Only the props BO1's clipmap collides with (staticModelList, OAT fork dump): others (snow mounds,
+        # far scenery) were never solid and blocked doors when they were (6 Dec).
+        sm_key = lambda m, o: (m, round(o[0]), round(o[1]), round(o[2]))
+        solid = {sm_key(e["model"], e["origin"]) for e in json.load(open(sm_path))["staticModels"]}
+        cache, prop_brushes, prop_tris = {}, [], []
         mi = col_material(w, 1, 0)
         for pi, pl in enumerate(json.load(open(PROPS))["placements"]):
             m = pl["model"]
+            if sm_key(m, pl["origin"]) not in solid:
+                continue
             if m not in cache:
                 f = os.path.join(coll_dir, m + ".json")
-                cache[m] = prop_coll_hulls(json.load(open(f))) if os.path.exists(f) else []
+                cache[m] = prop_coll_pieces(json.load(open(f))) if os.path.exists(f) else []
+            hulls = cache[m]
             R = angles_matrix(pl["angles"]) * pl["scale"]
-            for hi, H in enumerate(cache[m]):
-                P = to_gltf((H @ R.T + np.array(pl["origin"])).astype(np.float32))
+            o = np.array(pl["origin"])
+            for hi, H in enumerate(hulls):
+                P = to_gltf((H @ R.T + o).astype(np.float32))
                 fan = [(0, k, k + 1) for k in range(1, len(P) - 1)]
                 mm = w.mesh(P, np.tile([0, 1, 0], (len(P), 1)), fan, mi)
                 prop_brushes.append(w.node(f"propcol_{pi}_{hi}", {"model": "brush"}, mesh=mm))
         roots.append(w.node("PropBrushes", children=prop_brushes))
-        print(f"col: {len(prop_brushes)} prop collision brushes from {sum(1 for v in cache.values() if v)} models")
+        print(f"col: props: {len(prop_brushes)} brushes from {sum(1 for v in cache.values() if v)} models")
     roots.append(w.node("Terrain", children=terrain_nodes))
     print(f"col: {len(brush_nodes)} brushes, {len(keep)}/{len(tris)} terrain tris, {len(w.materials)} materials")
 

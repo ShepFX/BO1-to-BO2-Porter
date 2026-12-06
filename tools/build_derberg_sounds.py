@@ -13,7 +13,24 @@ import mapcfg as C
 import build_sth_weapons as W
 import build_derberg_weapons as D
 import bo1_weapon_sounds
-from build_sth_sounds import copy_pcm
+import wave
+import numpy as np
+
+
+def copy_pcm_mono(src, dst):
+    """PCM wav -> mono 16-bit (stereo averaged). Every sound in this bank is 'loaded' (held in memory): at
+    48 kHz stereo it reached 72 MB with the hellhound sounds and then nothing in it played, guns or dogs
+    (6 Dec); mono halves it, and 3D sounds are positioned as mono anyway."""
+    with wave.open(src) as w:
+        p, frames = w.getparams(), w.readframes(w.getnframes())
+    a = np.frombuffer(frames, np.int16)
+    if p.nchannels > 1:
+        a = a[:len(a) // p.nchannels * p.nchannels].reshape(-1, p.nchannels).astype(np.int32).mean(axis=1).astype(np.int16)
+    with wave.open(dst, "wb") as o:
+        o.setnchannels(1)
+        o.setsampwidth(2)
+        o.setframerate(p.framerate)
+        o.writeframes(a.tobytes())
 
 assert C.MAP == "derberg", "PORT_MAP=derberg"
 RAW = D.RAW
@@ -30,6 +47,12 @@ def weapon_fields():
         f["_notetracks"] = " ".join(sorted(W.anim_notetracks(f)))
         f["_sndnt"] = " ".join(sorted(W.anim_sndnt(f)))
         out.append(f)
+    for name in D.SOUND_ONLY:  # stock BO2 guns given their BO1 sounds (build_derberg_weapons.sound_only)
+        path = os.path.join(W.BO1_WEAPONS, name)
+        if os.path.exists(path):
+            f = dict(W.load(path)[1])
+            f["_notetracks"] = f["_sndnt"] = ""
+            out.append(f)
     return out
 
 
@@ -66,7 +89,7 @@ def main():
         rel = f"sound/wpn/bo1/{os.path.basename(wav)}"
         dst = os.path.join(RAW, rel)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
-        copy_pcm(wav, dst)
+        copy_pcm_mono(wav, dst)
         r = list(first[template])
         r[col["Name"]] = alias
         r[col["FileSource"]] = "raw\\" + rel.replace("/", "\\")
