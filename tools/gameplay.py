@@ -60,6 +60,9 @@ THEATER_AISLE = (90, (80, 760), 60)
 NODE_FLOOR = json.load(open(C.ex("node_floor.json")))["floor"] if os.path.exists(C.ex("node_floor.json")) else {}
 
 
+BO2_UPS = [72, 96, 127, 154, 222]  # zm_nuked soldier zombie jump-ups
+
+
 def bo2_animscript(bo1, drop=None):
     """drop: the begin->end height. BO2 traversals run noclip and restore gravity at the end, so an
     animation that drops further than the ledge leaves the zombie inside the floor: use the tallest
@@ -67,8 +70,11 @@ def bo2_animscript(bo1, drop=None):
     if bo1 == "zombie_mantle_over_40":
         return "zm_mantle_over_40"
     if bo1 == "zombie_jump_up_to_climb" and C.MAP == "derberg":
-        # BO2 Nuketown's climb-up (the soldier zombies' own ASD has it); script from zm_nuked.ff (6 Dec)
-        return "zm_jump_up_to_climb"
+        # Der Berg's climb-ups are all 96 high. BO2's zm_jump_up_to_climb doesn't reach the ledge (zombies
+        # jumped up and fell back down, 6 Dec); Nuketown's soldier ASD has exact jump-ups: smallest that clears it.
+        h = -drop if drop is not None else 96
+        ups = [u for u in BO2_UPS if u >= h - 8]
+        return f"zm_jump_up_{min(ups) if ups else max(BO2_UPS)}"
     m = re.match(r"zombie_jump_down_(\d+)", bo1 or "")
     if m:
         h = drop if drop is not None else int(m.group(1))
@@ -110,6 +116,12 @@ def aisle_node(origin, nodes):
 
 def vec(s):
     return np.array([float(x) for x in s.split()], float)
+
+
+def pathdata_compiled():
+    """BO1's compiled path network goes into the map (tools/pathdata.py): every window keeps its BO1 climb."""
+    import pathdata
+    return pathdata.available()
 
 
 # Window climb edits for tools/pathdata.py (compiled path network), filled by build().
@@ -175,7 +187,7 @@ def build(ents, add_entity, add_volume, add_solid=None, zone_at=None):
         B = np.array([board[0], board[1], min(floor_z, vec(begin["origin"])[2] - 8) + 4]) - 30 * d
         ang = np.array([0, yaw, 0])
         goal_keys = {"classname": "script_struct", "targetname": "exterior_goal", "target": g["target"], "script_string": bid}
-        if WINDOW_FLAT.get(g["target"], False):
+        if WINDOW_FLAT.get(g["target"], False) and not pathdata_compiled():
             goal_keys["script_parameters"] = "walk_in"  # patched _zm_spawner: open the clip, no climb anim
         add_entity(goal_keys, B - 3 * d - [0, 0, 4], ang)
         if add_solid and clip is not None and C.MAP == "derberg" and clip.get("model", "").startswith("*"):

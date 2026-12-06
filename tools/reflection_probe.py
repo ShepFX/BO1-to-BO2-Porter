@@ -9,7 +9,7 @@ images/_reflection_probe0.dds when it exists.
 import os
 import struct
 
-GREY = (34, 36, 40)  # dim, slightly cool (snowy map)
+GREY = (0, 0, 0)  # stock probe 0 is black; grey lit every shiny surface (yellow pipes, white patches, 6 Dec)
 
 
 def _rgb565(r, g, b):

@@ -7,10 +7,9 @@ the fork's T5 path dumper: Unlinker --include-assets gameworldsp) and compile it
 
 Node i of the dump is node entity i of the BO1 .ents (same order and origins, checked 6 Dec), so
 the porter's window edits are applied by index:
-  - ledged windows: climb begin/end move to the rebuilt zbarrier layout (B, B + 80d)
-  - flat (walk-in) windows: the 40-unit mantle floats zombies in BO2, so begin/end become plain
-    nodes and their link a normal walk link (the window clip, DYNAMIC_PATH, blocks it until the
-    boards are down)
+  - windows: BO1's climb (mantle over 40) at BO1's spot, nodes named after the window
+    (begin = goal.target, end = goal.target + "_end") for the map script, which cuts the end node's
+    walk links while the boards are up
   - other traversals: BO1 animscript -> BO2 one (gameplay.bo2_animscript); unsupported ones lose
     their traversal link
 Node count is unchanged, so BO1's path visibility (n*(n-1) bits in both games) is copied as is.
@@ -97,17 +96,9 @@ def build(ents, windows, bo2_animscript, out_path):
         if e is not None:
             out[b]["target"] = w["name"] + "_end"
             out[e]["targetname"] = w["name"] + "_end"
-        if w["flat"]:
-            plain(b)
-            if e is not None:
-                plain(e)
-            flat += 1
-            continue
-        out[b]["origin"] = [float(x) for x in w["B"]]
-        moved.add(b)
-        if e is not None:
-            out[e]["origin"] = [float(x) for x in w["E"]]
-            moved.add(e)
+        # Every window keeps BO1's own climb at BO1's spot (6 Dec: flat windows as walk-ins had zombies
+        # walking through the sandbags; BO1 mantled over them).
+        flat += bool(w["flat"])
         out[b]["animscript"] = "zm_mantle_over_40"
 
     renamed, dropped = {}, 0
@@ -137,6 +128,6 @@ def build(ents, windows, bo2_animscript, out_path):
     json.dump(js, open(out_path, "w"))
     trav = sum(1 for n in out if n["type"] == 17)
     print(f"pathdata: {len(out)} nodes, {sum(len(n['links']) for n in out)} links, {trav} traversals "
-          f"({len(moved) // 2} window climbs moved, {flat} flat windows walk-in, {dropped} dropped), "
+          f"({len(window_begins)} window climbs, {flat} of them flat, {dropped} dropped), "
           f"{len(js['tree'])} tree nodes; {renamed}")
     return js
