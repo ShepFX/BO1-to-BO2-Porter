@@ -526,7 +526,9 @@ def build_col(ents):
         sel_all = keep[tmat[keep] == mat_idx]
         cm = mats[mat_idx] if mat_idx >= 0 else {"contentFlags": 1, "surfaceFlags": 0}
         groups = [(sel_all, cm["contentFlags"])]
-        if C.MAP == "derberg" and cm["contentFlags"] & 0x2080 == 0x2080 and not cm["contentFlags"] & 0x10001:
+        if False and C.MAP == "derberg" and cm["contentFlags"] & 0x2080 == 0x2080 and not cm["contentFlags"] & 0x10001:
+            # (build 8 hack, off since build 14: real prop collision replaced it, and it turned BO1's
+            # walk-through snow lips at doorways into steps)
             groups = [(sel_all[~flat_face[sel_all]], cm["contentFlags"]), (sel_all[flat_face[sel_all]], cm["contentFlags"] | 1)]
             made_solid += int(flat_face[sel_all].sum())
         for gi, (sel, flags) in enumerate(groups):
@@ -548,7 +550,26 @@ def build_col(ents):
         sm_key = lambda m, o: (m, round(o[0]), round(o[1]), round(o[2]))
         solid = {sm_key(e["model"], e["origin"]) for e in json.load(open(sm_path))["staticModels"]}
         cache, prop_brushes, prop_tris = {}, [], []
-        mi = col_material(w, 1, 0)
+        # Player/zombie clip only: BO1's bullet collision for props is already in the terrain (0x2080 tris),
+        # and solid brushes stopped bullets at chain-link fences (6 Dec).
+        mi = col_material(w, 0x10000 | 0x20000 | 0x8000000, 0)
+        # Props BO1 already gave hand-made player clip (terrain tris with playerclip/solid, e.g. Der Berg's
+        # teleporter pad ramp) keep only that: the decomposed model pieces on top left a lip players
+        # couldn't walk over onto the pad (6 Dec).
+        pblock = np.array([bool(mats[t]["contentFlags"] & 0x10001) for t in tmat[keep]], bool)
+        pc = P3[keep][pblock].mean(1)
+        pc = pc[np.argsort(pc[:, 0])]
+        skipped = 0
+
+        def has_own_clip(lo, hi):
+            i0, i1 = np.searchsorted(pc[:, 0], [lo[0] - 4, hi[0] + 4])
+            q = pc[i0:i1]
+            q = q[((q >= lo - 4) & (q <= hi + 4)).all(1)]
+            if len(q) < 8:
+                return False
+            span, own = hi[:2] - lo[:2], q[:, :2].max(0) - q[:, :2].min(0)
+            return bool((own >= 0.7 * span).all())
+
         for pi, pl in enumerate(json.load(open(PROPS))["placements"]):
             m = pl["model"]
             if sm_key(m, pl["origin"]) not in solid:
@@ -559,13 +580,19 @@ def build_col(ents):
             hulls = cache[m]
             R = angles_matrix(pl["angles"]) * pl["scale"]
             o = np.array(pl["origin"])
+            if hulls:
+                allp = np.concatenate(hulls) @ R.T + o
+                if has_own_clip(allp.min(0), allp.max(0)):
+                    skipped += 1
+                    continue
             for hi, H in enumerate(hulls):
                 P = to_gltf((H @ R.T + o).astype(np.float32))
                 fan = [(0, k, k + 1) for k in range(1, len(P) - 1)]
                 mm = w.mesh(P, np.tile([0, 1, 0], (len(P), 1)), fan, mi)
                 prop_brushes.append(w.node(f"propcol_{pi}_{hi}", {"model": "brush"}, mesh=mm))
         roots.append(w.node("PropBrushes", children=prop_brushes))
-        print(f"col: props: {len(prop_brushes)} brushes from {sum(1 for v in cache.values() if v)} models")
+        print(f"col: props: {len(prop_brushes)} brushes from {sum(1 for v in cache.values() if v)} models, "
+              f"{skipped} placements kept BO1's own clip")
     roots.append(w.node("Terrain", children=terrain_nodes))
     print(f"col: {len(brush_nodes)} brushes, {len(keep)}/{len(tris)} terrain tris, {len(w.materials)} materials")
 

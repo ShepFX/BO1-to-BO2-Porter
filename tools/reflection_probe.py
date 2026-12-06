@@ -37,6 +37,44 @@ def _scale_dxt1(data, k):
     return bytes(out)
 
 
+def _face_means(data):
+    """Average RGB of each face's top mip of a DXT1 cube (block endpoints)."""
+    w = struct.unpack_from("<I", data, 16)[0]
+    mips = max(1, struct.unpack_from("<I", data, 28)[0])
+    face_size = sum(max(1, (w >> m) // 4) ** 2 * 8 for m in range(mips))
+    top = max(1, w // 4) ** 2
+    out = []
+    for f in range(6):
+        acc, n = [0, 0, 0], 0
+        base = 128 + f * face_size
+        for b in range(top):
+            for c in struct.unpack_from("<HH", data, base + b * 8):
+                acc[0] += ((c >> 11) & 31) * 255 // 31
+                acc[1] += ((c >> 5) & 63) * 255 // 63
+                acc[2] += (c & 31) * 255 // 31
+                n += 1
+        out.append(tuple(a // max(n, 1) for a in acc))
+    return out
+
+
+def _write_cube(path, faces):
+    """Stock probe layout (4x4 DXT5 cube, 3 mips), one colour per face."""
+    size, mips = 4, 3
+    header = bytearray(128)
+    header[0:4] = b"DDS "
+    flags = 0x1 | 0x2 | 0x4 | 0x1000 | 0x20000 | 0x80000
+    struct.pack_into("<IIIIIII", header, 4, 124, flags, size, size, 16, 1, mips)
+    struct.pack_into("<II4s", header, 76, 32, 0x4, b"DXT5")
+    struct.pack_into("<II", header, 108, 0x1000 | 0x8 | 0x400000, 0xFE00)
+    body = b""
+    for rgb in faces:
+        c = _rgb565(*rgb)
+        body += (bytes([255, 255, 0, 0, 0, 0, 0, 0]) + struct.pack("<HHI", c, c, 0)) * mips
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(bytes(header) + body)
+
+
 def bo1_probe(dump):
     """The BO1 map's own baked probe cube (Husky/OAT dump: images/_reflection_probe1.dds; probe 0 is a stub)."""
     best = None
@@ -56,12 +94,14 @@ def write(path, rgb=GREY, dump=None):
     if src:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         data = open(src, "rb").read()
-        if data[84:88] == b"DXT1" and PROBE_SCALE != 1.0:
-            data = _scale_dxt1(data, PROBE_SCALE)
-        with open(path, "wb") as o:
-            o.write(data)
-        print(f"reflection probe: BO1 {os.path.basename(src)} x{PROBE_SCALE}")
-        return
+        if data[84:88] == b"DXT1":
+            # One probe for the whole map: BO1's sharp cube is a picture of one spot, which flat glass then
+            # mirrored everywhere (6 Dec: "door reflections show the original map", green glass). Keep only
+            # each face's average colour, dimmed, in the stock 4x4 layout.
+            faces = [tuple(min(255, int(c * PROBE_SCALE)) for c in col) for col in _face_means(data)]
+            _write_cube(path, faces)
+            print(f"reflection probe: BO1 {os.path.basename(src)} face averages x{PROBE_SCALE}: {faces}")
+            return
     size, mips = 4, 3
     header = bytearray(128)
     header[0:4] = b"DDS "
