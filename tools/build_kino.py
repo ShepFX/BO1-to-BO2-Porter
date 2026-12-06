@@ -10,6 +10,7 @@ import mapcfg as C
 import numpy as np
 import obj_load
 import gameplay
+import pathdata
 import doors
 from glb import GlbWriter, to_gltf, yaw_matrix
 
@@ -488,6 +489,9 @@ def build_col(ents):
         return o
     pn_nodes = [w.node(f"pathnode_{i}", {"classname": "node_pathnode"}, translation=to_gltf(node_origin(e)))
                 for i, e in enumerate(pn)]
+    if pathdata.available():
+        pn_nodes = []  # compiled into the map (BSP/pathdata.json), no node entities
+        print("pathnodes: compiled path network, node entities skipped")
     if zfix:
         print(f"pathnodes: {sum(e['origin'] in zfix for e in pn)} heights corrected")
     if C.MAP == "sth":
@@ -584,6 +588,8 @@ def build_col(ents):
     def add_entity(keys, origin, angles):
         if os.environ.get("PORT_NO_NEGOTIATION") and keys.get("classname", "").startswith("node_negotiation"):
             return  # diagnostics only
+        if pathdata.available() and keys.get("classname", "").startswith("node_"):
+            return  # compiled path network (tools/pathdata.py)
         gp_nodes.append(w.node(f"gp_{len(gp_nodes)}", dict(keys), matrix=prop_matrix(origin, angles, 1.0)))
 
     def add_volume(keys, sub):
@@ -617,6 +623,8 @@ def build_col(ents):
         return bool(kids)
 
     stats = gameplay.build(ents, add_entity, add_volume, add_solid)
+    if pathdata.available():
+        pathdata.build(ents, gameplay.PATH_WINDOWS, gameplay.bo2_animscript, os.path.join(OUT, "pathdata.json"))
 
     def add_trigger(keys, bo1_trigger):
         sub = int(bo1_trigger["model"][1:])

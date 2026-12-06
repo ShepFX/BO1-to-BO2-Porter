@@ -112,6 +112,10 @@ def vec(s):
     return np.array([float(x) for x in s.split()], float)
 
 
+# Window climb edits for tools/pathdata.py (compiled path network), filled by build().
+PATH_WINDOWS = []
+
+
 def build(ents, add_entity, add_volume, add_solid=None):
     """add_entity(keys, origin, angles); add_volume(keys, submodel_index) for brush entities."""
     by_target = {}
@@ -192,6 +196,8 @@ def build(ents, add_entity, add_volume, add_solid=None):
             add_entity({"classname": "node_negotiation_begin", "targetname": g["target"], "target": end_name,
                         "animscript": "zm_mantle_over_40", "script_string": bid}, B, ang)
             add_entity({"classname": "node_negotiation_end", "targetname": end_name}, B + 80 * d, ang)
+        PATH_WINDOWS.append({"begin": begin, "end": end, "B": B, "E": B + 80 * d,
+                             "flat": bool(WINDOW_FLAT.get(g["target"], False))})
         goal_pos.append((B, g["target"], bid))
     stats["windows"] = len(goals)
 
