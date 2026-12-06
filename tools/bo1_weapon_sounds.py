@@ -177,3 +177,27 @@ def rows(weapon_files):
             if alias in raw:
                 out.append((alias, template_for(alias), wav, PREFIX + sec if sec else ""))
     return out, seen
+
+
+def alias_rows(names, template, prefix=""):
+    """BO1 aliases by name (and their secondaries) -> BO2 rows, like rows() but for any sound; template(alias)
+    picks the Origins row whose settings to copy."""
+    b = bank()
+    queue, seen, out = sorted(n for n in names if n in b), set(), []
+    while queue:
+        alias = queue.pop(0)
+        if alias in seen or alias not in b:
+            continue
+        seen.add(alias)
+        for var in b[alias]:
+            if not var.file or var.file[0] != "loaded" or not var.file[1].name:
+                continue
+            snd = var.file[1]
+            wav = os.path.join(OUT, re.sub(r"[^A-Za-z0-9_]+", "_", snd.name.replace("sound\\", "")[:-4]) + ".wav")
+            if not decode(snd, wav):
+                continue
+            sec = var.secondary if var.secondary in b else ""
+            if sec and sec not in seen:
+                queue.append(sec)
+            out.append((prefix + alias, template(alias), wav, prefix + sec if sec else ""))
+    return out

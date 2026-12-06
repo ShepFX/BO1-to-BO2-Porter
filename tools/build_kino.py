@@ -12,6 +12,7 @@ import obj_load
 import gameplay
 import pathdata
 import reflection_probe
+import dog_asd
 import doors
 from glb import GlbWriter, to_gltf, yaw_matrix
 
@@ -180,6 +181,13 @@ def build_gfx(ents):
     lp = C.ex("vertex_light.npy")
     L = np.load(lp) if os.path.exists(lp) else np.ones(len(V), np.float32)
     COL = np.stack([L, L, L, np.ones_like(L)], axis=1).astype(np.float32)
+    vbin_a = C.ex("kino_gfx_vertices.bin")
+    if C.MAP == "derberg" and os.path.exists(vbin_a):
+        # BO1 vertex alpha (4th colour byte): fades blend surfaces (terrain *_blend overlays, snow decals)
+        # into the ground. Without it they end in hard straight edges (6 Dec). Opaque techniques ignore it.
+        raw_a = np.fromfile(vbin_a, np.uint8)
+        va = raw_a[:len(raw_a) // 44 * 44].reshape(-1, 44)[:, 19].astype(np.float32) / 255.0
+        COL[:len(va), 3] = va[:len(COL)]
     if C.MAP == "sth":
         import sth_lighting
         COL = sth_lighting.tint(V_game, L, ents)
@@ -325,6 +333,14 @@ def build_gfx(ents):
     if C.MAP != "kino":
         ws = next(e for e in ents if e.get("classname") == "worldspawn")
         moon_color = tuple(vec(ws.get("suncolor", " ".join(map(str, MOON_COLOR)))))
+        if C.MAP == "derberg":
+            # The sun is the ONLY light on props here (uniform light grid), while BO1 also baked its lamps
+            # into them; Der Berg's deep-blue suncolor (0.2 0.4 0.7) turned grey rocks blue (6 Dec).
+            # Keep its brightness, 30% of its saturation.
+            c = np.array(moon_color, float)
+            lum = float(c @ [0.2126, 0.7152, 0.0722])
+            moon_color = tuple(0.3 * c + 0.7 * lum)
+            print(f"moonlight: {tuple(round(x, 3) for x in moon_color)}")
     moon = w.light("directional", moon_color, {"intensity": str(MOON_INTENSITY)})
     tilt = np.radians(60)
     Rm = np.array([[1, 0, 0], [0, np.cos(tilt), np.sin(tilt)], [0, -np.sin(tilt), np.cos(tilt)]])
@@ -348,6 +364,25 @@ def build_gfx(ents):
     lines += [f"material,{m}" for m in sorted(set(mat_map.values()) | set(mat_map_extra) | set(top_groups))]
     lines += [f"xmodel,{m}" for m in sorted(set(props["models"].values()))]
     open(zone, "w").write("\n".join(lines) + "\n")
+
+
+def prop_coll_hulls(js):
+    """Hull points (model space) of a BO1 xmodel's solid collSurfs, one array per convex piece. Each
+    XModelCollTri_s is plane + svec/tvec: s = svec.p - svec.w, t likewise; corners (s,t) = (0,0),(1,0),(0,1)."""
+    out = []
+    for surf in js["surfs"]:
+        if not surf["contents"] & 1:
+            continue
+        pts = []
+        for t in surf["tris"]:
+            A = np.array([t[0:3], t[4:7], t[8:11]], float)
+            try:
+                pts += [np.linalg.solve(A, [t[3], st[0] + t[7], st[1] + t[11]]) for st in ((0, 0), (1, 0), (0, 1))]
+            except np.linalg.LinAlgError:
+                continue
+        if len(pts) >= 4:
+            out.append(np.unique(np.round(np.array(pts), 3), axis=0))
+    return out
 
 
 def prop_matrix(origin, angles, scale):
@@ -445,6 +480,26 @@ def build_col(ents):
             terrain_nodes.append(w.node(f"terrain_{mat_idx}_{gi}", {"model": "terrain"}, mesh=m))
     if made_solid:
         print(f"col: {made_solid} flat bullet-only terrain tris made solid")
+    # Static props' own solid collision: BO1 xmodel collSurfs (OAT fork dumps them to out/xmodelcoll/),
+    # placed like the props. Without it players walk through doors, crates, tanks... (6 Dec).
+    coll_dir = os.path.join(C.DUMP, "out", "xmodelcoll")
+    if os.path.isdir(coll_dir) and os.path.exists(PROPS):
+        # Each collSurf is a convex piece: one brush (hull points) per piece per placement.
+        cache, prop_brushes = {}, []
+        mi = col_material(w, 1, 0)
+        for pi, pl in enumerate(json.load(open(PROPS))["placements"]):
+            m = pl["model"]
+            if m not in cache:
+                f = os.path.join(coll_dir, m + ".json")
+                cache[m] = prop_coll_hulls(json.load(open(f))) if os.path.exists(f) else []
+            R = angles_matrix(pl["angles"]) * pl["scale"]
+            for hi, H in enumerate(cache[m]):
+                P = to_gltf((H @ R.T + np.array(pl["origin"])).astype(np.float32))
+                fan = [(0, k, k + 1) for k in range(1, len(P) - 1)]
+                mm = w.mesh(P, np.tile([0, 1, 0], (len(P), 1)), fan, mi)
+                prop_brushes.append(w.node(f"propcol_{pi}_{hi}", {"model": "brush"}, mesh=mm))
+        roots.append(w.node("PropBrushes", children=prop_brushes))
+        print(f"col: {len(prop_brushes)} prop collision brushes from {sum(1 for v in cache.values() if v)} models")
     roots.append(w.node("Terrain", children=terrain_nodes))
     print(f"col: {len(brush_nodes)} brushes, {len(keep)}/{len(tris)} terrain tris, {len(w.materials)} materials")
 
@@ -655,9 +710,11 @@ def build_col(ents):
 
     stats = gameplay.build(ents, add_entity, add_volume, add_solid, zone_at)
     # One cube map for the map's reflection probe (the fork used a 2D image: green reflections).
-    reflection_probe.write(os.path.join(C.BUILD, f"zone_raw/{C.T6}/images/_reflection_probe0.dds"))
+    reflection_probe.write(os.path.join(C.BUILD, f"zone_raw/{C.T6}/images/_reflection_probe0.dds"), dump=C.DUMP)
     if pathdata.available():
         pd = pathdata.build(ents, gameplay.PATH_WINDOWS, gameplay.bo2_animscript, os.path.join(OUT, "pathdata.json"))
+        dog_asd.write({n["animscript"] for n in pd["nodes"] if n.get("animscript")},
+                      os.path.join(C.BUILD, f"zone_raw/{C.T6}/animstatedefs"))
         # Stock maps list every compiled node again as a node entity, in the same order; the game pairs
         # them by index and keeps only as many compiled nodes as there are node entities (6 Dec: 1520
         # entities cut Der Berg's 1664 nodes and lost 5 window climbs).

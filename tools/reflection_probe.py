@@ -16,7 +16,28 @@ def _rgb565(r, g, b):
     return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
 
 
-def write(path, rgb=GREY):
+def bo1_probe(dump):
+    """The BO1 map's own baked probe cube (Husky/OAT dump: images/_reflection_probe1.dds; probe 0 is a stub)."""
+    best = None
+    d = os.path.join(dump, "out", "images")
+    for n in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        if n.startswith("_reflection_probe") and n.endswith(".dds"):
+            p = os.path.join(d, n)
+            if os.path.getsize(p) > 1024 and (best is None or os.path.getsize(p) > os.path.getsize(best)):
+                best = p
+    return best
+
+
+def write(path, rgb=GREY, dump=None):
+    """Probe 0 for the BO2 map. A black probe makes every reflective model black (power-ups, 6 Dec), so use the
+    BO1 map's own baked cube when the dump has one; otherwise the stock-style black stub."""
+    src = bo1_probe(dump) if dump else None
+    if src:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(src, "rb") as f, open(path, "wb") as o:
+            o.write(f.read())
+        print(f"reflection probe: BO1 {os.path.basename(src)}")
+        return
     size, mips = 4, 3
     header = bytearray(128)
     header[0:4] = b"DDS "

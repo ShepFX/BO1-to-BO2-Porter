@@ -247,7 +247,8 @@ def main():
             skipped["tool/sky/shadow"].append(name)
             continue
         # BO1 terrain blends (e.g. eb_ter_trashpile_blend) are often the only floor surface: draw opaque.
-        tech = t6_technique(bo1_tech, opaque="_ter_" in name)
+        # Der Berg: blended with BO1's vertex alpha instead (build_kino.py), which fades their edges.
+        tech = t6_technique(bo1_tech, opaque="_ter_" in name and C.MAP != "derberg")
         if name == "global_black":
             tech = T6_UNLIT["wc_unlit"]  # BO1's void filler: flat black, no reflections
         if not tech or tech not in templates:

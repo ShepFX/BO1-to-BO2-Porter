@@ -33,6 +33,17 @@ def weapon_fields():
     return out
 
 
+def dog_template(alias):
+    """Origins alias row with suitable settings for a hellhound sound."""
+    if alias.startswith("mus_") or alias == "zmb_dog_round_start":
+        return "mus_zombie_round_start"
+    if "_step_" in alias:
+        return "fly_step_crawler"
+    if "loop" in alias:
+        return "fly_dtp_slide_loop_npc_default"
+    return "zmb_ai_mechz_death_explode"
+
+
 def main():
     with open(TEMPLATES, encoding="latin1", newline="") as f:
         reader = csv.reader(f)
@@ -43,6 +54,13 @@ def main():
     for r in rows:
         first.setdefault(r[col["Name"]], r)
     wrows, _ = bo1_weapon_sounds.rows(weapon_fields())
+    # Hellhounds: no stock BO2 bank we load has their sounds (Nuketown's only has the explosion), so the
+    # aliases BO2's dog scripts and BO1's dog anims play come from BO1, under their own names (6 Dec).
+    b = bo1_weapon_sounds.bank()
+    dog = set()
+    for bk in b.banks:
+        dog |= {n for n in bk.keys() if ("hellhound" in n or "dog" in n) and not n.startswith("mpl_")}
+    wrows += bo1_weapon_sounds.alias_rows(dog, dog_template)
     out = []
     for alias, template, wav, secondary in wrows:
         rel = f"sound/wpn/bo1/{os.path.basename(wav)}"
