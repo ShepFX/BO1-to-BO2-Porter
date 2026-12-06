@@ -90,6 +90,13 @@ def build(ents, windows, bo2_animscript, out_path):
         if b is None:
             continue
         window_begins.add(b)
+        # Named after the window (goal.target): the map script cuts begin<->end while boards are up.
+        # BO2's blocker_disconnect_paths is an empty stub, so without this zombies path through
+        # boarded windows on their way elsewhere.
+        out[b]["targetname"] = w["name"]
+        if e is not None:
+            out[b]["target"] = w["name"] + "_end"
+            out[e]["targetname"] = w["name"] + "_end"
         if w["flat"]:
             plain(b)
             if e is not None:

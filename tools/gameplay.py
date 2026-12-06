@@ -116,7 +116,7 @@ def vec(s):
 PATH_WINDOWS = []
 
 
-def build(ents, add_entity, add_volume, add_solid=None):
+def build(ents, add_entity, add_volume, add_solid=None, zone_at=None):
     """add_entity(keys, origin, angles); add_volume(keys, submodel_index) for brush entities."""
     by_target = {}
     for e in ents:
@@ -151,7 +151,7 @@ def build(ents, add_entity, add_volume, add_solid=None):
     begins_all = [e for e in ents if e.get("classname") == "node_negotiation_begin"
                   and e.get("animscript") == "zombie_mantle_over_40"]
     ends_by_name = {e["targetname"]: e for e in ents if e.get("classname") == "node_negotiation_end"}
-    used_begins, goal_pos = set(), []
+    used_begins, goal_pos, inside_pos = set(), [], {}
     for g in goals:
         bid = f"kino_{g['target']}"
         parts = by_target.get(g["target"], [])
@@ -196,9 +196,10 @@ def build(ents, add_entity, add_volume, add_solid=None):
             add_entity({"classname": "node_negotiation_begin", "targetname": g["target"], "target": end_name,
                         "animscript": "zm_mantle_over_40", "script_string": bid}, B, ang)
             add_entity({"classname": "node_negotiation_end", "targetname": end_name}, B + 80 * d, ang)
-        PATH_WINDOWS.append({"begin": begin, "end": end, "B": B, "E": B + 80 * d,
+        PATH_WINDOWS.append({"name": g["target"], "begin": begin, "end": end, "B": B, "E": B + 80 * d,
                              "flat": bool(WINDOW_FLAT.get(g["target"], False))})
         goal_pos.append((B, g["target"], bid))
+        inside_pos[bid] = B + 100 * d + np.array([0, 0, 32])
     stats["windows"] = len(goals)
 
     # Derberg: the Pack-a-Punch door's clip (the teleporter script deletes it on the third link).
@@ -255,11 +256,20 @@ def build(ents, add_entity, add_volume, add_solid=None):
         if e.get("classname", "") in ZOMBIE_SPAWNER_CLASSES and e.get("targetname") in zone_of_group \
                 and e.get("script_string") != "riser":
             zone_spawner_pos.setdefault(zone_of_group[e["targetname"]], []).append(vec(e["origin"]))
+    by_volume = 0
     for gp, _t, bid in goal_pos:
+        # The room the window opens into (BO1 zone volume around a point inside it). Nearest
+        # walker spawners only as a fallback: they put windows of locked rooms into the start zone (6 Dec).
+        z = zone_at(inside_pos[bid]) if zone_at else None
+        if z in zone_spawner_pos:
+            window_zone[bid] = z
+            by_volume += 1
+            continue
         best = min(((min(np.linalg.norm(gp - q) for q in qs), z) for z, qs in zone_spawner_pos.items()),
                    default=(None, None), key=lambda x: x[0] if x[0] is not None else 1e9)
         if best[1] is not None:
             window_zone[bid] = best[1]
+    stats["windows zoned by volume"] = by_volume
     spots = dropped = theater_moved = 0
     special_spot = None
     has_dog_spots = any(e.get("classname") == "script_struct" and e.get("targetname", "").endswith("_dog") for e in ents)

@@ -11,6 +11,7 @@ import numpy as np
 import obj_load
 import gameplay
 import pathdata
+import reflection_probe
 import doors
 from glb import GlbWriter, to_gltf, yaw_matrix
 
@@ -622,7 +623,24 @@ def build_col(ents):
             gp_nodes.append(w.node(f"gp_{len(gp_nodes)}", dict(keys, model="*"), children=kids))
         return bool(kids)
 
-    stats = gameplay.build(ents, add_entity, add_volume, add_solid)
+    def zone_at(point):
+        """Zone whose BO1 info_volume contains point (brush AABBs), else None."""
+        for e in ents:
+            if e.get("classname") != "info_volume" or not e.get("model", "").startswith("*"):
+                continue
+            sub = int(e["model"][1:])
+            R = angles_matrix(vec(e.get("angles", "0 0 0")))
+            o = np.array(vec(e.get("origin", "0 0 0")))
+            for b in clip["brushes"]:
+                if b["submodel"] == sub and len(b["hull"]) >= 4:
+                    H = np.array(b["hull"]) @ R.T + o
+                    if np.all(point >= H.min(0) - 1) and np.all(point <= H.max(0) + 1):
+                        return e.get("targetname")
+        return None
+
+    stats = gameplay.build(ents, add_entity, add_volume, add_solid, zone_at)
+    # One cube map for the map's reflection probe (the fork used a 2D image: green reflections).
+    reflection_probe.write(os.path.join(C.BUILD, f"zone_raw/{C.T6}/images/_reflection_probe0.dds"))
     if pathdata.available():
         pathdata.build(ents, gameplay.PATH_WINDOWS, gameplay.bo2_animscript, os.path.join(OUT, "pathdata.json"))
 

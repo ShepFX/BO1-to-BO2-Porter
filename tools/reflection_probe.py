@@ -1,0 +1,32 @@
+"""Default reflection probe cube map for maps built with the OAT fork.
+
+The fork's GfxWorld has one reflection probe. With no cube map it used the 2D $black image, which
+BO2 samples as a cube: reflective surfaces (scratched metal, wet floors) came out lime green.
+Stock maps' probe 0 is a 4x4 DXT5 cube with 3 mips (zm_transit: black). We write the same layout in
+a dim neutral grey so metal keeps a little shine; the fork's linker picks up
+images/_reflection_probe0.dds when it exists.
+"""
+import os
+import struct
+
+GREY = (34, 36, 40)  # dim, slightly cool (snowy map)
+
+
+def _rgb565(r, g, b):
+    return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
+
+
+def write(path, rgb=GREY):
+    size, mips = 4, 3
+    header = bytearray(128)
+    header[0:4] = b"DDS "
+    flags = 0x1 | 0x2 | 0x4 | 0x1000 | 0x20000 | 0x80000  # caps|height|width|pixelformat|mipmapcount|linearsize
+    struct.pack_into("<IIIIIII", header, 4, 124, flags, size, size, 16, 1, mips)
+    struct.pack_into("<II4s", header, 76, 32, 0x4, b"DXT5")  # pixel format: FOURCC
+    struct.pack_into("<II", header, 108, 0x1000 | 0x8 | 0x400000, 0xFE00)  # texture|complex|mipmap, all 6 cube faces
+    c = _rgb565(*rgb)
+    block = bytes([255, 255, 0, 0, 0, 0, 0, 0]) + struct.pack("<HHI", c, c, 0)  # opaque alpha, one colour
+    face = block * mips  # 4x4, 2x2, 1x1: one block each
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(bytes(header) + face * 6)
