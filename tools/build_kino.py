@@ -566,6 +566,39 @@ def build_col(ents):
         pc = pc[np.argsort(pc[:, 0])]
         skipped = 0
 
+        # Floor heights under props: up-facing collision triangles and tops of BO1's blocking brushes.
+        up = P3[keep][np.abs(nz[keep]) > 0.7].mean(1)
+        btops = np.array([[ (np.min(h, 0)[0] + np.max(h, 0)[0]) / 2, (np.min(h, 0)[1] + np.max(h, 0)[1]) / 2, np.max(h, 0)[2]]
+                          for h in (np.array(b["hull"], np.float64) for b in clip["brushes"]
+                                    if b["submodel"] == 0 and len(b["hull"]) >= 4 and b["contents"] & 0x10001)])
+        floors = np.concatenate([up, btops]) if len(btops) else up
+        floors = floors[np.argsort(floors[:, 0])]
+        ground_skipped = 0
+
+        def floor_under(lo, hi):
+            c = (lo + hi) / 2
+            i0, i1 = np.searchsorted(floors[:, 0], [lo[0] - 32, hi[0] + 32])
+            q = floors[i0:i1]
+            q = q[(np.abs(q[:, 1] - c[1]) <= (hi[1] - lo[1]) / 2 + 32) & (q[:, 2] <= lo[2] + 8)]
+            return q[:, 2].max() if len(q) else None
+
+        # Use-trigger volumes players must reach (Pack-a-Punch, teleporter core, perks, switches). Concave
+        # props split into convex pieces filled Der Berg's Pack-a-Punch alcove and part of the teleporter
+        # (7 Dec): pieces overlapping a use trigger are dropped; BO1's own clip outlines those spots.
+        use_boxes = []
+        for e in ents:
+            if e.get("classname") == "trigger_use" and e.get("model", "").startswith("*"):
+                hs = [np.array(b["hull"], np.float64) for b in clip["brushes"]
+                      if b["submodel"] == int(e["model"][1:]) and len(b["hull"]) >= 4]
+                if hs:
+                    Hs = np.concatenate(hs) + np.array(vec(e.get("origin", "0 0 0")))
+                    use_boxes.append((Hs.min(0), Hs.max(0)))
+        trig_skipped = 0
+
+        def blocks_use(P):
+            a, c = P.min(0), P.max(0)
+            return any((a < hi_ - 2).all() and (c > lo_ + 2).all() for lo_, hi_ in use_boxes)
+
         def has_own_clip(lo, hi):
             i0, i1 = np.searchsorted(pc[:, 0], [lo[0] - 4, hi[0] + 4])
             q = pc[i0:i1]
@@ -590,14 +623,24 @@ def build_col(ents):
                 if has_own_clip(allp.min(0), allp.max(0)):
                     skipped += 1
                     continue
+                # Low floor clutter (snow clusters, sandbags, tyres, crates) above step height snagged
+                # players running through doorways (7 Dec): walk through it instead.
+                fz = floor_under(allp.min(0), allp.max(0))
+                if fz is not None and allp[:, 2].max() - fz <= 36:
+                    ground_skipped += 1
+                    continue
             for hi, H in enumerate(hulls):
-                P = to_gltf((H @ R.T + o).astype(np.float32))
+                Pw = H @ R.T + o
+                if blocks_use(Pw):
+                    trig_skipped += 1
+                    continue
+                P = to_gltf(Pw.astype(np.float32))
                 fan = [(0, k, k + 1) for k in range(1, len(P) - 1)]
                 mm = w.mesh(P, np.tile([0, 1, 0], (len(P), 1)), fan, mi)
                 prop_brushes.append(w.node(f"propcol_{pi}_{hi}", {"model": "brush"}, mesh=mm))
         roots.append(w.node("PropBrushes", children=prop_brushes))
         print(f"col: props: {len(prop_brushes)} brushes from {sum(1 for v in cache.values() if v)} models, "
-              f"{skipped} placements kept BO1's own clip")
+              f"{skipped} placements kept BO1's own clip, {ground_skipped} low floor clutter walk-through, {trig_skipped} pieces cleared from use triggers")
     roots.append(w.node("Terrain", children=terrain_nodes))
     print(f"col: {len(brush_nodes)} brushes, {len(keep)}/{len(tris)} terrain tris, {len(w.materials)} materials")
 
