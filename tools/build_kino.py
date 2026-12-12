@@ -574,6 +574,11 @@ def build_col(ents):
         # Player/zombie clip only: BO1's bullet collision for props is already in the terrain (0x2080 tris),
         # and solid brushes stopped bullets at chain-link fences (6 Dec).
         mi = col_material(w, 0x10000 | 0x20000 | 0x8000000, 0)
+        # Steel railings also stop bullets (owner, 12 Dec: shooting through them looked wrong). Only steel:
+        # chain-link fences stay shoot-through.
+        steel = re.compile(os.environ.get("PORT_BULLET_PROPS", r"^(p_rus_handrail_|static_berlin_railing)"))
+        mi_steel = col_material(w, 0x2080 | 0x10000 | 0x20000 | 0x8000000, 0)
+        steel_n = 0
         # Props BO1 already gave hand-made player clip (terrain tris with playerclip/solid, e.g. Der Berg's
         # teleporter pad ramp) keep only that: the decomposed model pieces on top left a lip players
         # couldn't walk over onto the pad (6 Dec).
@@ -608,7 +613,14 @@ def build_col(ents):
                       if b["submodel"] == int(e["model"][1:]) and len(b["hull"]) >= 4]
                 if hs:
                     Hs = np.concatenate(hs) + np.array(vec(e.get("origin", "0 0 0")))
-                    use_boxes.append((Hs.min(0), Hs.max(0)))
+                    lo_, hi_ = Hs.min(0), Hs.max(0)
+                    if (hi_ - lo_)[:2].min() >= 80:
+                        # Walk-in triggers (teleporter pads) clear a player's full height: Der Berg's pad
+                        # trigger is 64 tall and the cage top's convex pieces sat 60 above the floor, so the
+                        # pad was a solid block (12 Dec).
+                        hi_ = hi_.copy()
+                        hi_[2] = max(hi_[2], lo_[2] + 96)
+                    use_boxes.append((lo_, hi_))
         trig_skipped = 0
 
         def blocks_use(P):
@@ -634,7 +646,9 @@ def build_col(ents):
             hulls = cache[m]
             R = angles_matrix(pl["angles"]) * pl["scale"]
             o = np.array(pl["origin"])
-            if hulls:
+            is_steel = bool(C.MAP == "derberg" and steel.match(m))
+            steel_n += bool(is_steel and hulls)
+            if hulls and not is_steel:
                 allp = np.concatenate(hulls) @ R.T + o
                 if has_own_clip(allp.min(0), allp.max(0)):
                     skipped += 1
@@ -652,11 +666,11 @@ def build_col(ents):
                     continue
                 P = to_gltf(Pw.astype(np.float32))
                 fan = [(0, k, k + 1) for k in range(1, len(P) - 1)]
-                mm = w.mesh(P, np.tile([0, 1, 0], (len(P), 1)), fan, mi)
+                mm = w.mesh(P, np.tile([0, 1, 0], (len(P), 1)), fan, mi_steel if is_steel else mi)
                 prop_brushes.append(w.node(f"propcol_{pi}_{hi}", {"model": "brush"}, mesh=mm))
         roots.append(w.node("PropBrushes", children=prop_brushes))
         print(f"col: props: {len(prop_brushes)} brushes from {sum(1 for v in cache.values() if v)} models, "
-              f"{skipped} placements kept BO1's own clip, {ground_skipped} low floor clutter walk-through, {trig_skipped} pieces cleared from use triggers")
+              f"{skipped} placements kept BO1's own clip, {ground_skipped} low floor clutter walk-through, {trig_skipped} pieces cleared from use triggers, {steel_n} steel railings stop bullets")
     roots.append(w.node("Terrain", children=terrain_nodes))
     print(f"col: {len(brush_nodes)} brushes, {len(keep)}/{len(tris)} terrain tris, {len(w.materials)} materials")
 
