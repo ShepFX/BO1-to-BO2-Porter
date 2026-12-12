@@ -31,7 +31,7 @@ They're working tools from a real project rather than a polished one-click conve
 - **Games:** BO1 and BO2 game files (Plutonium T5 and T6).
 - **OAT:** [LJW-Dev OpenAssetTools BSP fork](https://github.com/LJW-Dev/OpenAssetTools), v2.0 release binaries (`Unlinker.exe`, `Linker.exe`).
 - **Husky:** built with the patch in `husky/` (see below).
-- **Python 3** with `numpy` and `Pillow`.
+- **Python 3** with `numpy`, `scipy` and `Pillow`.
 - **FFmpeg** (e.g. `winget install Gyan.FFmpeg`), for BO1 xWMA sounds.
 - **Visual Studio 2022 Build Tools** to build the Husky CLI.
 

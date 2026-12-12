@@ -105,6 +105,46 @@ SURFACE_TYPES = ["", "bark", "brick", "carpet", "cloth", "concrete", "dirt", "fl
                  "tallgrass", "riotshield"]
 
 
+def hull_faces(H):
+    """Outward triangles of the convex hull of points H (a BO1 brush's corners), via qhull."""
+    from scipy.spatial import ConvexHull
+    H = np.unique(np.round(np.asarray(H, np.float64), 3), axis=0)
+    try:
+        hull = ConvexHull(H, qhull_options="Qt")
+    except Exception:
+        return []  # flat or degenerate brush: nothing to collide with
+    c = H.mean(0)
+    tris = []
+    for simplex, eq in zip(hull.simplices, hull.equations):
+        a, b, d = H[simplex]
+        if np.cross(b - a, d - a) @ eq[:3] < 0:
+            b, d = d, b
+        tris.append((a, b, d))
+    return tris
+
+
+def aabb_excess(H):
+    """How much thicker (units) a brush's axis-aligned bounds are than the brush itself."""
+    from scipy.spatial import ConvexHull
+    H = np.unique(np.round(np.asarray(H, np.float64), 3), axis=0)
+    try:
+        vol = ConvexHull(H).volume
+    except Exception:
+        return 0.0
+    d = np.sort(H.max(0) - H.min(0))
+    return (np.prod(np.maximum(d, 1e-3)) - vol) / max(d[1] * d[2], 1.0)
+
+
+# Rotated brushes collide as their bounds in BO2; ones whose bounds add more than this many units become exact
+# collision triangles. Collision vertices are capped at 65535 (16-bit), so only the bad ones fit (12 Dec).
+ROT_EXCESS = float(os.environ.get("PORT_ROT_EXCESS", 32))
+
+
+def is_axial_box(H, tol=0.6):
+    lo, hi = H.min(0), H.max(0)
+    return bool(np.all((np.abs(H - lo) < tol) | (np.abs(H - hi) < tol)))
+
+
 def col_material(w, contents, sflags):
     key = (contents, sflags)
     surf = flag_names(sflags, SURFACE_BITS)
@@ -481,6 +521,7 @@ def build_col(ents):
 
     print(f"col: {len(window_boxes)} window approaches keep BO1 0x2080 as bullet clip")
     brush_nodes = []
+    rot_tris, rot_count = {}, 0
     for b in clip["brushes"]:
         if len(b["hull"]) < 4:
             continue
@@ -501,11 +542,27 @@ def build_col(ents):
                 continue
             H = H @ pl[0].T + pl[1]
         mi = col_material(w, contents, b["surfaceFlags"])
+        if not is_axial_box(H) and aabb_excess(H) > ROT_EXCESS:
+            # Rotated brushes collide in BO2 as their axis-aligned bounds (Der Berg's 25-degree pad stairwell
+            # was a solid block up to the landing; 12 Dec): emit their exact hull as collision triangles.
+            rot_tris.setdefault((contents, b["surfaceFlags"]), []).extend(hull_faces(H))
+            rot_count += 1
+            continue
         P = to_gltf(H.astype(np.float32))
         tris = [(0, i, i + 1) for i in range(1, len(P) - 1)]
         m = w.mesh(P, np.tile([0, 1, 0], (len(P), 1)), tris, mi)
         brush_nodes.append(w.node(f"brush_{b['index']}", {"model": "brush"}, mesh=m))
     roots.append(w.node("Brushes", children=brush_nodes))
+    rot_nodes = []
+    for (cf, sf), T in rot_tris.items():
+        mi = col_material(w, cf, sf)
+        for gi in range(0, len(T), 20000):
+            chunk = np.array(T[gi:gi + 20000], np.float64).reshape(-1, 3)
+            P = to_gltf(chunk.astype(np.float32))
+            m = w.mesh(P, np.tile([0, 1, 0], (len(P), 1)), np.arange(len(P)).reshape(-1, 3), mi)
+            rot_nodes.append(w.node(f"rotbrush_{cf:x}_{gi}", {"model": "terrain"}, mesh=m))
+    roots.append(w.node("RotatedBrushes", children=rot_nodes))
+    print(f"col: {rot_count} rotated brushes as {sum(len(T) for T in rot_tris.values())} exact collision triangles")
 
     # Terrain triangles grouped by clipmap material, trimmed to the engine limit by dropping the smallest.
     # Triangles owned by brush models are entity-local: move static ones into place, drop the rest.
