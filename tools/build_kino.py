@@ -464,13 +464,29 @@ def build_col(ents):
     # clip, so players can't walk out through an unboarded window while zombies still climb in.
     window_clips = {int(e["model"][1:]): (angles_matrix(vec(e.get("angles", "0 0 0"))), np.array(vec(e["origin"])))
                     for e in ents if e.get("script_noteworthy") == "clip" and re.match(r"pf\d+_auto1$", e.get("targetname", ""))}
+    # Window approach boxes (window clip origin to its exterior_goal, 48 out each side): the 0x2080 remap
+    # below skips them, as each window's sill and frame are 0x2080 bits too, and as zombie clip they held
+    # zombies outside the boards where the queue behind them jammed (12 Dec).
+    clip_origin = {e["targetname"]: np.array(vec(e["origin"])) for e in ents
+                   if e.get("script_noteworthy") == "clip" and re.match(r"pf\d+_auto1$", e.get("targetname", ""))}
+    window_boxes = []
+    for e in ents:
+        if e.get("targetname") == "exterior_goal" and e.get("target") in clip_origin:
+            P = np.array([np.array(vec(e["origin"])), clip_origin[e["target"]]])
+            window_boxes.append((P.min(0) - [48, 48, 64], P.max(0) + [48, 48, 96]))
+
+    def at_window(H):
+        lo, hi = H.min(0), H.max(0)
+        return any((lo < bh).all() and (hi > bl).all() for bl, bh in window_boxes)
+
+    print(f"col: {len(window_boxes)} window approaches keep BO1 0x2080 as bullet clip")
     brush_nodes = []
     for b in clip["brushes"]:
         if len(b["hull"]) < 4:
             continue
         H = np.array(b["hull"], np.float64)
         contents = b["contents"]
-        if C.MAP == "derberg" and contents & 0x2080 == 0x2080 and not contents & 0x10001:
+        if C.MAP == "derberg" and contents & 0x2080 == 0x2080 and not contents & 0x10001 and not at_window(H):
             # BO1's 0x2080 clip brushes stopped players and AI there (stair ramps, door bands, tall clip over
             # railings). As BO2 bullet clip they did the reverse: dogs climbed the raw steps and got stuck,
             # shots couldn't go down stairs or over rails (6 Dec). Player + zombie clip, bullets pass.
@@ -762,8 +778,9 @@ def build_col(ents):
                 contents = b["contents"]
                 if solid and not contents & 0x10001:
                     # Derberg's door brushes are only clipshot+clipmissile (0x2080): players walked
-                    # through closed doors. Door parts must block players and zombies (6 Dec).
-                    contents |= 0x1
+                    # through closed doors. Door parts must block players and zombies (6 Dec), as player +
+                    # monster clip so they don't block the use trace to the buy trigger (12 Dec).
+                    contents |= 0x10000 | 0x20000
                 key = (contents, b["surfaceFlags"])
                 if key not in door_mat:
                     door_mat[key] = col_material(w, *key)
@@ -777,9 +794,11 @@ def build_col(ents):
             # through them in BO2 (6 Dec). Thin parts only (panels, bars), never big scenery chunks.
             lo, hi = np.array(bnd[0], np.float64), np.array(bnd[1], np.float64)
             if (hi - lo).min() <= 32 and (hi - lo).max() >= 48:
+                # Player + monster clip only: a solid (0x1) slab cut through the middle of every buy trigger
+                # and blocked the use trace, so no door showed a prompt (12 Dec).
                 key = ("doorslab", 0)
                 if key not in door_mat:
-                    door_mat[key] = col_material(w, 0x1 | 0x8000000, 0)
+                    door_mat[key] = col_material(w, 0x10000 | 0x20000 | 0x8000000, 0)
                 C8 = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
                 H = to_gltf((C8 + doors.SHIFT.get(sub, 0)).astype(np.float32))
                 m = w.mesh(H, np.tile([0, 1, 0], (len(H), 1)), [(0, i, i + 1) for i in range(1, len(H) - 1)], door_mat[key])
