@@ -170,6 +170,11 @@ def convert(name, template, token, base, aliases, models):
         if is_anim and val:
             anims.add(val)
         out.append((key, val))
+    # A dual wield's left-hand gun is BO2 inventory type dwlefthand (as stock fivesevenlh_zm). As "primary"
+    # it was a separate gun: switching away from Nacht's dual CZ75 left the left pistol floating (12 Dec).
+    fields = dict(out)
+    if fields.get("dualWield") == "1" and re.search(r"lh_(upgraded_)?zm$", name):
+        out = [(k, "dwlefthand" if k == "inventoryType" else v) for k, v in out]
     # Animation notetracks named after a sound alias: map them to the renamed (prefixed) alias.
     notes = sorted(n for n in anim_notetracks(bo1) if ws.PREFIX + n in aliases)
     for i, (key, val) in enumerate(out):

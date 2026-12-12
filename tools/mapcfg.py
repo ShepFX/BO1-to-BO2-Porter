@@ -1,4 +1,4 @@
-"""Which BO1 map the port tools work on: PORT_MAP=kino (default), sth or derberg.
+"""Which BO1 map the port tools work on: PORT_MAP=kino (default), sth, derberg or nacht.
 
 Each map keeps its own <prefix>-dump (OAT Unlinker), <prefix>-extract (memory reads, json) and
 <prefix>-build (Linker zone_source/zone_raw/zone_out) folders.
@@ -10,12 +10,13 @@ MAPS = {
     "kino": dict(bo1="zombie_theater", mod="zm_ShepsKino"),
     "sth": dict(bo1="zombie_sth", mod="zm_StairwayToHell"),
     "derberg": dict(bo1="zombie_derberg", mod="zm_derberg"),
+    "nacht": dict(bo1="zombie_cod5_prototype", mod="zm_nacht"),
 }
 MAP = os.environ.get("PORT_MAP", "kino")
 BO1 = MAPS[MAP]["bo1"]
 MOD = MAPS[MAP]["mod"]
-# BO2 zone / map name the build writes. Kino and Stairway replaced zm_transit; Derberg is standalone.
-T6 = {"derberg": "zm_derberg"}.get(MAP, "zm_transit")
+# BO2 zone / map name the build writes. Kino and Stairway replaced zm_transit; Derberg and Nacht are standalone.
+T6 = {"derberg": "zm_derberg", "nacht": "zm_nacht"}.get(MAP, "zm_transit")
 DUMP = os.path.join(ROOT, f"{MAP}-dump")
 EXTRACT = os.path.join(ROOT, f"{MAP}-extract")
 BUILD = os.path.join(ROOT, f"{MAP}-build")
